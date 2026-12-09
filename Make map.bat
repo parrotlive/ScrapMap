@@ -6,6 +6,7 @@ rem
 rem Pass any argument and it runs on the command line instead:
 rem     "Make map.bat" --list
 rem     "Make map.bat" --all --px 64
+rem     "Make map.bat" edit --list
 
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"

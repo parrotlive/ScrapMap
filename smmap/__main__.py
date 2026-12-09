@@ -63,11 +63,26 @@ def pick_save(saves, wanted=None):
     return (surv or saves or [None])[0]
 
 
+# A second command, reached by naming it first. Everything else here reads a
+# save and draws it; `move` writes one back. It is a word rather than a flag
+# because the two share almost no arguments, and it is only ever the first word
+# on the line, so a world of your own called "move" is still a world you can
+# render by naming it anywhere a save is expected.
+_MOVE = ("move", "edit")
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] in _MOVE:
+        from . import edit
+        return edit.main(argv[1:])
     ap = argparse.ArgumentParser(
         prog="smmap",
         description="Render a map of a Scrap Mechanic survival world, "
-                    "flat or in 3D.")
+                    "flat or in 3D.",
+        epilog="There is a second command for changing a world rather than "
+               "drawing it: `smmap move --list` numbers everything standing "
+               "in one, and `smmap move --help` says how to shift it about.")
     ap.add_argument("save", nargs="?",
                     help="save name or .db path (default: your most recent survival world)")
     ap.add_argument("-o", "--out", help="output file (.html or .png)")
@@ -86,6 +101,34 @@ def main(argv=None):
                     help="with --3d, how many objects to carry, biggest first "
                          "(default %d; 0 for every one of them)"
                          % objects3d.DEFAULT_BUDGET)
+    ap.add_argument("--fly", action="store_true",
+                    help="open the world in a window rather than writing a "
+                         "page: the same world, every object of it, and no "
+                         "file to carry it")
+    ap.add_argument("--mesh", type=int, default=1, metavar="N",
+                    help="with --fly, take every Nth ground sample "
+                         "(default 1, the whole of it)")
+    ap.add_argument("--frames", type=int, default=0, metavar="N",
+                    help="with --fly, close after N frames and report what "
+                         "they cost")
+    ap.add_argument("--least", type=float, default=None, metavar="PIXELS",
+                    help="with --fly, do not draw a thing that comes out "
+                         "smaller than this many pixels (0 draws everything)")
+    ap.add_argument("--shot", metavar="PATH",
+                    help="with --fly and --frames, write the last frame to a "
+                         "PNG on the way out")
+    ap.add_argument("--floor", metavar="N",
+                    help="with --fly, fly floor N of the underground instead "
+                         "of the surface, numbered as the maps number them: "
+                         "1 is the first floor down")
+    ap.add_argument("--no-rock", dest="rock", action="store_false",
+                    help="draw the floors of the underground from their "
+                         "tiles' layers, without reading the rock itself")
+    ap.add_argument("--cave-step", type=int, choices=(1, 2, 4, 8),
+                    metavar="N",
+                    help="with --3d or --fly, mesh the rock of a floor every "
+                         "N metres: 1, 2, 4 or 8 (default: the finest that "
+                         "fits in a page)")
     ap.add_argument("--no-shade", action="store_true", help="disable hillshading")
     ap.add_argument("--no-structures", action="store_true",
                     help="draw bare terrain, without buildings, rocks and trees")
@@ -152,6 +195,19 @@ def main(argv=None):
     if args.three_d and args.png:
         print("  (ignoring --png: --3d writes a page, not an image)")
         args.png = False
+    if args.fly:
+        # A window is not a file, so the flags about which file to write and
+        # how many of them have nothing to say here.
+        if args.png:
+            print("  (ignoring --png: --fly opens a window, not an image)")
+            args.png = False
+        if args.all:
+            print("  (ignoring --all: --fly opens one world at a time)")
+            args.all = False
+    elif args.floor:
+        print("  (ignoring --floor: it says which floor --fly opens, and a "
+              "map draws every floor)")
+        args.floor = None
 
     if args.all:
         targets = [s for s in saves if s.folder.lower() == "survival"]
@@ -172,6 +228,9 @@ def main(argv=None):
             written.append(out)
 
     if not written:
+        if args.fly:            # the window was the output, and it has closed
+            print("")
+            return 0 if getattr(args, "flew", False) else 2
         return _fail("Nothing was rendered.",
                      "Creative worlds have no overworld terrain; try a survival save.")
 
@@ -243,12 +302,17 @@ def render_one(save, index, args):
         # before the surface is drawn, because the surface page carries the lift
         # panel that links to them.
         found = []
-        if args.underground:
+        if args.underground or (args.fly and args.floor):
             from . import underground as ug
             found = ug.floors(sf, index)
             if found:
                 print("         under it: floor %s"
                       % ", ".join("%s (%s)" % (f.label, f.name) for f in found))
+        if args.fly and args.floor:
+            # The surface is not drawn at all: the window is for one world at
+            # a time, and this one is under it.
+            args.flew = _fly_floor(save, sf, index, info, found, args)
+            return None
 
         # What this world holds that no tile accounts for: what was built in
         # it, and everywhere the save remembers something happening.
@@ -260,7 +324,7 @@ def render_one(save, index, args):
         progress = _progress()
 
         arr = r.render(hillshade=not args.no_shade, progress=progress,
-                       fields=args.three_d)
+                       fields=args.three_d or args.fly)
         if progress:
             sys.stdout.write("\r" + " " * 40 + "\r")
         print("         rendered in %.1fs" % (time.time() - t0))
@@ -274,6 +338,16 @@ def render_one(save, index, args):
         # A .png has no bar to put a lift panel in.
         lift = (output.lift_for(save, found, three_d=args.three_d)
                 if found and not want_png else None)
+        if args.fly:
+            if args.objects:
+                sys.stdout.write("         standing the objects up...\r")
+                sys.stdout.flush()
+            payload = output.solid_payload(r, cd, info, save, db=args.db,
+                                           objects=args.objects,
+                                           budget=args.budget, saved=saved)
+            sys.stdout.write(" " * 40 + "\r")
+            args.flew = _fly(payload, save.name, args)
+            return None
         if args.three_d:
             path = root + ".html"
             if args.objects:
@@ -301,6 +375,72 @@ def render_one(save, index, args):
         return path
 
 
+def _fly_floor(save, sf, index, info, found, args):
+    """Open the window on one floor of the underground."""
+    from . import underground as ug
+
+    floor = next((f for f in found if str(f.label) == str(args.floor)), None)
+    if floor is None:
+        print("         ! there is no floor %s under this world%s"
+              % (args.floor, (": try " + ", ".join(str(f.label) for f in found))
+                 if found else ""))
+        return False
+    rock, materials, _ = _rock_for(floor, sf, index, args)
+    r = ug.UndergroundRenderer(floor, index,
+                               px=ug.plan_px(args.px, three_d=True),
+                               asset_db=args.db,
+                               structures=not args.no_structures,
+                               rock=rock, materials=materials)
+    saved = _saved(sf, floor.world.id, info, args)
+    r.render(hillshade=not args.no_shade, fields=True)
+    if args.objects:
+        sys.stdout.write("         standing the objects up...\r")
+        sys.stdout.flush()
+    payload = output.floor_payload(r, floor, info, save, db=args.db,
+                                   objects=args.objects, budget=args.budget,
+                                   saved=saved, rock=rock, materials=materials,
+                                   cave_step=args.cave_step)
+    sys.stdout.write(" " * 40 + "\r")
+    return _fly(payload, "%s  floor %s" % (save.name, floor.label), args)
+
+
+def _rock_for(floor, sf, index, args):
+    """The floor's rock and its colours, unless asked not to read them, with
+    a line if they would not read."""
+    from . import underground as ug
+
+    if not args.rock:
+        return None, None, None
+    rock, materials, why = ug.rock_of(floor, sf, index)
+    if why:
+        print("         ! floor %s drawn from its tiles: its rock would not "
+              "read (%s)" % (floor.label, why))
+    return rock, materials, why
+
+
+def _fly(payload, name, args):
+    """Open the window on a world, and say what it cost when it closes."""
+    from . import viewergl
+
+    kw = {} if args.least is None else {"least": args.least}
+    took = viewergl.run(payload, name, decimate=args.mesh, frames=args.frames,
+                        shot=args.shot, **kw)
+    if not took:
+        return False
+    print("         terrain %.2fs, objects %.2fs, upload %.2fs"
+          % (took["terrain"], took["objects"], took["upload"]))
+    print("         %s of %s objects in %s draws, %s triangles"
+          % (format(took["instances"], ",d"), format(took["placed"], ",d"),
+             format(took["draws"], ",d"), format(took["triangles"], ",d")))
+    if took["frames"]:
+        print("         %d frames in %.1fs -- %.0f fps, %.1f ms a frame"
+              % (took["frames"], took["seconds"], took["fps"],
+                 1000.0 / took["fps"] if took["fps"] else 0.0))
+    if took.get("shot"):
+        print("         %s" % took["shot"])
+    return True
+
+
 def _saved(sf, world_id, info, args):
     """What one world of the save holds, and a line about it."""
     if not args.creations or world_id is None:
@@ -325,13 +465,16 @@ def _render_floor(floor, found, save, sf, index, info, args, folder, png=False):
     from . import underground as ug
 
     t0 = time.time()
-    r = ug.UndergroundRenderer(floor, index, px=max(4, args.px),
+    rock, materials, _ = _rock_for(floor, sf, index, args)
+    r = ug.UndergroundRenderer(floor, index,
+                               px=ug.plan_px(args.px, three_d=args.three_d),
                                asset_db=args.db,
-                               structures=not args.no_structures)
+                               structures=not args.no_structures,
+                               rock=rock, materials=materials)
     saved = _saved(sf, floor.world.id, info, args)
     progress = _progress()
     arr = r.render(hillshade=not args.no_shade, progress=progress,
-                   fields=args.three_d)
+                   fields=args.three_d or args.fly)
     if progress:
         sys.stdout.write("\r" + " " * 40 + "\r")
     if saved is not None:
@@ -346,10 +489,13 @@ def _render_floor(floor, found, save, sf, index, info, args, folder, png=False):
     if args.three_d:
         output.write_floor3d(path, r, floor, info, save, db=args.db,
                              objects=args.objects, budget=args.budget,
-                             floors=lift, saved=saved)
+                             floors=lift, saved=saved,
+                             rock=rock, materials=materials,
+                             cave_step=args.cave_step)
     else:
         output.write_floor(path, img, r, floor, info, save, png=png,
-                           floors=lift, saved=saved)
+                           floors=lift, saved=saved,
+                           rock=rock, materials=materials)
     print("         floor %-2s %s  (%.1fs)" % (floor.label, path,
                                                time.time() - t0))
     if floor.missing:

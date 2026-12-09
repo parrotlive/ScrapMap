@@ -43,11 +43,13 @@ VOID_MARK = 3
 # Cap for the two textures, in texels on the long side. The height cap is what
 # the shape of the land is worth: at this size a full 9 km world gets a height
 # every twelve metres, which is enough for a warehouse to still be a box rather
-# than a bump, and it costs a couple of megabytes in the page. The colour cap
-# only has to stay inside what a modest GPU will accept, and the page shrinks
-# it further if the one it is running on says less.
+# than a bump, and it costs a couple of megabytes in the page. The colour is
+# what you see when you get close, so it goes up at the detail it was drawn at:
+# a full world at fine is 9216 texels across, a metre each, and capping it at
+# 4096 threw more than half of that away. The cap left is what WebP can hold;
+# the page and the window bring it down themselves on a GPU that cannot take it.
 HEIGHT_TEXELS = 1536
-COLOUR_TEXELS = 4096
+COLOUR_TEXELS = 16383
 
 # What the detail setting is worth to the ground itself. A fixed cap makes the
 # ground mesh the same at every setting -- asking for fine and asking for normal
@@ -69,6 +71,19 @@ def texel_target(r):
     px = getattr(r, "px", REFERENCE_PX) or REFERENCE_PX
     scaled = int(round(HEIGHT_TEXELS * px / float(REFERENCE_PX)))
     return max(HEIGHT_TEXELS_MIN, min(HEIGHT_TEXELS_MAX, scaled))
+
+# The relief finer than the height texture can hold. At fine a full world has
+# a height every three metres and a colour every one, and what is in between --
+# the lip of a crater, the ruts in a field -- is what makes the flat map look
+# sharp, so it rides in the colour's alpha, which nothing else uses, and the
+# page lights it with whatever sun it has. 160 is level with the coarse surface;
+# each step of alpha is RELIEF_RANGE / RELIEF_SCALE metres, so it reaches a
+# metre up and 1.7 down, which holds all but the last percent of it. Anything
+# further off is a cliff, which the coarse surface carries itself.
+RELIEF_ZERO = 160
+RELIEF_SCALE = 95.0
+RELIEF_RANGE = 1.0
+RELIEF_CLIFF = 3.0
 
 # The tallest prop the shadow texture can describe. Nothing the world generator
 # places comes near it -- the silo is the tallest thing in a survival world and
@@ -188,7 +203,13 @@ def _spread(a, into, passes=3):
     return np.where(np.isnan(out), a, out)
 
 
-def height_texture(r, target=None, props=True, void=None):
+# How far ground the rock's mesh stands on is let down, so the mesh is what
+# is seen and the land under it is not. A metre and a half clears the mesh's
+# own rounding at the coarsest step a floor is meshed at.
+SINK = 1.5
+
+
+def height_texture(r, target=None, props=True, void=None, sink=None):
     """Pack the render's height fields into an (dh, dw, 4) uint8 array.
 
     Returns the array and the numbers needed to read it back: the world height
@@ -208,6 +229,8 @@ def height_texture(r, target=None, props=True, void=None):
     """
     target = target or texel_target(r)
     ground = _ground(r)
+    if sink is not None and sink.any():
+        ground = np.where(sink, ground - SINK, ground)
     top = _top(r) if props else np.zeros(ground.shape, np.float32)
     water = r.water_level.astype(np.float32)
     kind = r.water_kind
@@ -235,8 +258,14 @@ def height_texture(r, target=None, props=True, void=None):
 
     wet = surf > NO_LIQUID
     live = solid if hole is None else solid[~hole]
-    lo = float(live.min())
-    hi = float(live.max())
+    if live.size:
+        lo = float(live.min())
+        hi = float(live.max())
+    else:
+        # Nothing to draw at all: a floor whose rock is all mesh, with no
+        # tile ground anywhere open to the air. The texels are still packed,
+        # every one of them void, and need some range to be packed in.
+        lo = hi = 0.0
     if wet.any():
         lo = min(lo, float(surf[wet].min()))
         hi = max(hi, float(surf[wet].max()))
@@ -268,6 +297,8 @@ def height_texture(r, target=None, props=True, void=None):
         "lo": lo,
         "hi": hi,
         "metresPerTexel": f * mpp,
+        # Metres of fine relief per unit of the colour's alpha.
+        "relief": 255.0 * RELIEF_RANGE / RELIEF_SCALE,
         # What the textures span on the ground, padding included. The mesh is
         # laid out over this, so it is the size the world is drawn at.
         "spanX": dw * f * mpp,
@@ -284,17 +315,64 @@ def height_texture(r, target=None, props=True, void=None):
     }
 
 
+def _soften(a):
+    """The two passes of box blur the flat map takes before its hillshade, so
+    the slope of the corner heights does not print a 64 m grid; done in place
+    a row and a column at a time, which a fine world has the memory for."""
+    for _ in range(2):
+        b = a.copy()
+        b[1:] += a[:-1]
+        b[:-1] += a[1:]
+        b[0] += a[0]
+        b[-1] += a[-1]
+        b[:, 1:] += a[:, :-1]
+        b[:, :-1] += a[:, 1:]
+        b[:, 0] += a[:, 0]
+        b[:, -1] += a[:, -1]
+        b *= 0.2
+        a = b
+    return a
+
+
+def relief_alpha(r, f, dh, dw):
+    """The ground's fine relief, as an alpha channel for the colour texture.
+
+    What is left of the ground once the height texture has had its share: the
+    height texture is the ground's block mean, which the page reads back
+    bilinearly, so that is what comes off. None when the two textures are the
+    same size and there is nothing left over.
+    """
+    from PIL import Image
+
+    if f <= 1:
+        return None
+    g = _soften(_ground(r))
+    coarse = _reduce(_ground(r), f, dh, dw, "mean").astype(np.float32)
+    up = np.asarray(Image.fromarray(coarse, "F").resize((dw * f, dh * f),
+                                                         Image.BILINEAR))
+    d = _pad(g, f, dh, dw) - up
+    del g, up
+    d[np.abs(d) > RELIEF_CLIFF] = 0.0
+    d *= RELIEF_SCALE / RELIEF_RANGE
+    d += RELIEF_ZERO
+    return np.clip(np.round(d), 1, 255).astype(np.uint8)
+
+
 def colour_texture(r, cap=COLOUR_TEXELS):
     """The unshaded ground colour as a PIL image, padded to match the height.
 
     Padded, and then reduced only if it is larger than a GPU is obliged to
     accept. The 3D view does its own lighting, so what goes up is the colour
-    before render() shaded it.
+    before render() shaded it, with the relief too fine for the height texture
+    in its alpha (relief_alpha) for the page to light.
     """
     from PIL import Image
 
     f, dh, dw = _blocks(r.albedo.shape[0], r.albedo.shape[1], texel_target(r))
-    img = Image.fromarray(_pad(r.albedo, f, dh, dw))
+    rgb = _pad(r.albedo, f, dh, dw)
+    alpha = relief_alpha(r, f, dh, dw)
+    img = (Image.fromarray(rgb) if alpha is None
+           else Image.fromarray(np.dstack([rgb, alpha]), "RGBA"))
     if max(img.size) > cap:
         k = cap / float(max(img.size))
         img = img.resize((max(1, int(round(img.width * k))),
@@ -303,9 +381,9 @@ def colour_texture(r, cap=COLOUR_TEXELS):
     return img
 
 
-def payload(r, cd, objects=False, void=None):
+def payload(r, cd, objects=False, void=None, sink=None):
     """Everything the page needs about the world, ready to be JSON'd."""
-    hx, meta = height_texture(r, props=not objects, void=void)
+    hx, meta = height_texture(r, props=not objects, void=void, sink=sink)
     meta.update({
         "propCeiling": PROP_CEILING,
         "seed": str(cd.get("seed", "?")),

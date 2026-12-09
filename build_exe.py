@@ -2,8 +2,9 @@
 
     python build_exe.py
 
-PyInstaller bundles the interpreter, numpy, Pillow and tkinter alongside the
-package, so the result runs on a PC with no Python at all. It is built windowed:
+PyInstaller bundles the interpreter, numpy, Pillow, tkinter and the two
+libraries the window needs alongside the package, so the result runs on a PC
+with no Python at all. It is built windowed:
 double-clicked it opens the window, and run from a terminal with arguments it
 borrows that terminal (see smmap/app.py) and behaves like the command line.
 
@@ -22,7 +23,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.join(HERE, "build")
 VENV = os.path.join(WORK, "venv")
 NAME = "ScrapMap"
-NEEDS = ["pyinstaller", "numpy", "pillow"]
+# What the build environment needs, and what each one is called when imported,
+# which is how the environment is checked for being complete. moderngl and
+# pyglet are only for --fly; without them the executable still builds and still
+# does everything else, and the window says which one is missing.
+NEEDS = {"pyinstaller": "PyInstaller", "numpy": "numpy", "pillow": "PIL",
+         "moderngl": "moderngl", "pyglet": "pyglet"}
 
 # Nothing here uses any of this. The clean environment keeps most of it out on
 # its own; these are the ones that still get pulled in by something else's
@@ -80,12 +86,16 @@ def venv_python():
     if not os.path.isfile(py):
         print("making a build environment in %s ..." % VENV)
         subprocess.check_call([sys.executable, "-m", "venv", VENV])
-    have = subprocess.run([py, "-c", "import PyInstaller, numpy, PIL"],
-                          capture_output=True).returncode == 0
+    # Every one of them, not just the first three: an environment left over
+    # from an earlier build has the old list in it and would otherwise be
+    # taken for complete.
+    have = subprocess.run(
+        [py, "-c", "import " + ", ".join(sorted(set(NEEDS.values())))],
+        capture_output=True).returncode == 0
     if not have:
-        print("installing %s ..." % ", ".join(NEEDS))
+        print("installing %s ..." % ", ".join(sorted(NEEDS)))
         subprocess.check_call([py, "-m", "pip", "install", "--quiet",
-                               "--disable-pip-version-check"] + NEEDS)
+                               "--disable-pip-version-check"] + sorted(NEEDS))
     return py
 
 

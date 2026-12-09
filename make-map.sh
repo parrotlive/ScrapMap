@@ -81,6 +81,7 @@ if [ "$#" -eq 0 ]; then
         "  or use the command line:" \
         "      ./make-map.sh --list" \
         "      ./make-map.sh --3d" \
+        "      ./make-map.sh edit --list" \
         ""
 fi
 

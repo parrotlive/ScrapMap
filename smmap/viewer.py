@@ -330,9 +330,12 @@ function apply() {
   paint();
 }
 function fit() {
-  scale = Math.min(stage.clientWidth / META.w, stage.clientHeight / META.h) * 0.94;
-  tx = (stage.clientWidth - META.w * scale) / 2;
-  ty = (stage.clientHeight - META.h * scale) / 2;
+  /* A floor of the underground is mostly rock, so its page says where the
+     workings are and fits those rather than the whole of the floor. */
+  const f = META.focus || [0, 0, META.w, META.h];
+  scale = Math.min(stage.clientWidth / f[2], stage.clientHeight / f[3]) * 0.94;
+  tx = (stage.clientWidth - f[2] * scale) / 2 - f[0] * scale;
+  ty = (stage.clientHeight - f[3] * scale) / 2 - f[1] * scale;
   apply();
 }
 function zoomAt(cx, cy, factor) {

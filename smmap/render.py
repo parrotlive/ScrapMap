@@ -3,6 +3,7 @@
 import numpy as np
 
 from . import palette
+from .elevation import CELL, Elevation
 from .detail import NO_LIQUID, DetailBaker
 from .smlua import Uuid
 
@@ -157,38 +158,19 @@ class MapRenderer(object):
 
     # -- elevation from the save -----------------------------------------
 
-    def _elevation_grid(self):
-        """Per-corner base height as a (h+1, w+1) array, in metres.
-
-        Two things lift a cell off the datum: the save's own corner elevations,
-        and its cliff level, which counts eight metre steps. The cliff level is
-        stored per cell, so it is averaged onto the corners: a plateau then
-        keeps its full height inside and ramps down across the ring of cells at
-        its edge, which is where the game puts its cliff tiles. Added as a hard
-        per-cell step instead it draws a bright and dark rectangle around every
-        plateau in the world.
-        """
-        elev = self.cd.get("elevation") or {}
-        out = np.zeros((self.h + 1, self.w + 1), dtype=np.float32)
-        for j in range(self.h + 1):
-            row = elev.get(self.y0 + j)
-            if not row:
-                continue
-            for i in range(self.w + 1):
-                v = row.get(self.x0 + i)
-                if isinstance(v, (int, float)):
-                    out[j, i] = float(v)
-
-        cliff = self.cd.get("cliffLevel") or {}
-        cells = np.zeros((self.h, self.w), dtype=np.float32)
+    def _lift_into(self, hmap, relief):
+        """Fill ``hmap`` with what the save lifts each pixel by, a row of cells
+        at a time: the game's relief at the middle of the pixel, and its
+        cell's cliff (see :mod:`elevation`)."""
+        px = self.px
+        mpp = CELL / px
+        xs = self.x0 * CELL + (np.arange(self.w * px) + 0.5) * mpp
+        down = px - np.arange(px) - 0.5
         for j in range(self.h):
-            row = cliff.get(self.y0 + j) or {}
-            for i in range(self.w):
-                cells[j, i] = float(row.get(self.x0 + i, 0) or 0)
-        if cells.any():
-            pad = np.pad(cells, 1, mode="edge")
-            out += 2.0 * (pad[:-1, :-1] + pad[:-1, 1:] + pad[1:, :-1] + pad[1:, 1:])
-        return out
+            iy = (self.h - 1 - j) * px
+            ys = (self.y0 + j) * CELL + down * mpp
+            hmap[iy:iy + px] = (relief.grid(xs, ys)
+                                + np.repeat(relief.cliff[j], px)[None, :])
 
     def _placements(self, img):
         """Group the world's cells by the tile that fills them.
@@ -242,7 +224,12 @@ class MapRenderer(object):
         pools = np.full(img.shape[:2], NO_LIQUID, np.float32) if self.baker else None
         kinds = np.zeros(img.shape[:2], np.uint8) if self.baker else None
 
-        elev = self._elevation_grid()
+        # The save's relief goes down first, everywhere; each tile then adds
+        # the shape of its own ground on top, and the cells no tile fills go
+        # back to sea afterwards.
+        relief = Elevation(self.cd, self.tiles)
+        self._lift_into(hmap, relief)
+        filled = np.zeros((self.h, self.w), dtype=bool)
         groups = self._placements(img)
         # Which tile fills which cell. objects3d walks this to put the props
         # into the world as real meshes rather than as a footprint and a
@@ -251,17 +238,13 @@ class MapRenderer(object):
         # whether or not the fields are.
         self.placements = groups
         if fields:
-            # How high the ground under each cell corner sits. Only the solid
-            # view needs this, and it is a grid rather than a reference.
-            self.elevation = elev
+            # The save's relief, which the solid view stands the props on.
+            self.elevation = relief
         total = sum(len(v) for v in groups.values())
         done = 0
         # Only worth counting up the world's water levels if something is going
         # to ask what the sea level is.
         levels = {} if (self.empty and pools is not None) else None
-
-        t = np.linspace(0.0, 1.0, px, dtype=np.float32)
-        ty, tx = t[::-1][:, None], t[None, :]
 
         for tile, cells in groups.items():
             self.used[tile.name] = self.used.get(tile.name, 0) + len(cells)
@@ -280,13 +263,11 @@ class MapRenderer(object):
                 cut = (slice(sy, sy + px), slice(sx, sx + px))
                 img[iy:iy + px, ix:ix + px] = _orient(colour[cut], r)
 
-                # The save's corner heights carry the world's large scale relief
-                # and the tile's own field carries everything inside a cell.
-                e00, e10 = elev[j, i], elev[j, i + 1]
-                e01, e11 = elev[j + 1, i], elev[j + 1, i + 1]
-                base = (e00 * (1 - tx) * (1 - ty) + e10 * tx * (1 - ty) +
-                        e01 * (1 - tx) * ty + e11 * tx * ty)
+                # The save's relief carries the world's large scale and the
+                # tile's own field carries everything inside a cell.
+                base = hmap[iy:iy + px, ix:ix + px].copy()
                 hmap[iy:iy + px, ix:ix + px] = _orient(ground[cut], r) + base
+                filled[j, i] = True
 
                 if overlay is None:
                     continue
@@ -306,7 +287,11 @@ class MapRenderer(object):
                     # the world's height range to a billion metres and quantise
                     # every real hill in it to the same number.
                     here = _orient(overlay.surface[cut], r)
-                    here = np.where(here > NO_LIQUID, here + base, NO_LIQUID)
+                    # A lake's water is not lifted by the relief, only by the
+                    # cliff (GetAssetsForCell), so it lies level across the
+                    # cells of the lake however the ground under it rolls.
+                    lift = relief.cliff[j, i] if relief.lake[j, i] else base
+                    here = np.where(here > NO_LIQUID, here + lift, NO_LIQUID)
                     pools[iy:iy + px, ix:ix + px] = here
                     kinds[iy:iy + px, ix:ix + px] = _orient(overlay.kind[cut], r)
                     if levels is not None:
@@ -316,6 +301,9 @@ class MapRenderer(object):
             if progress:
                 progress(done, total)
 
+        for j, i in zip(*np.nonzero(~filled)):
+            iy, ix = (self.h - 1 - j) * px, i * px
+            hmap[iy:iy + px, ix:ix + px] = -12.0
         self.height_map = hmap
         # Water is only ever where a tile puts it. The one exception is a cell
         # the save has no tile for at all, which is open sea outside the world:
@@ -330,9 +318,8 @@ class MapRenderer(object):
             self._keep(img, hmap, top, level, kinds)
 
         if hillshade:
-            # Cell elevation is interpolated per cell, so its slope steps at every
-            # cell border. Smoothing before the gradient keeps the relief without
-            # printing a 64 m grid over the whole map.
+            # A light smoothing before the gradient, so the steps of the tiles'
+            # own two-metre height samples do not print as a texture.
             shade = self._shade(_smooth(hmap, 2))
             # Underwater relief should not glint; flatten the shading there.
             shade = np.where(hmap < level, 1.0 + (shade - 1.0) * 0.25, shade)

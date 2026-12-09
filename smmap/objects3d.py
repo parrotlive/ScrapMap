@@ -199,10 +199,12 @@ class MeshLibrary(object):
 class _TileProps(object):
     """One tile's props, prepared once however many cells the tile fills."""
 
-    __slots__ = ("pos", "mat", "mesh", "rgb", "radius", "cells", "_box")
+    __slots__ = ("pos", "mat", "mesh", "rgb", "radius", "cells", "_box",
+                 "root")
 
-    def __init__(self, pos, mat, mesh, rgb, radius, cells):
+    def __init__(self, pos, mat, mesh, rgb, radius, cells, root=None):
         self.pos = pos
+        self.root = pos[:, :2] if root is None else root
         self.mat = mat
         self.mesh = mesh
         self.rgb = rgb
@@ -238,6 +240,7 @@ def _prepare(tile, loader, db, lib):
     pos = props.pos[keep]
     mat = props.mat[keep]
     mesh = mesh[keep]
+    root = np.asarray(props.root, np.float32)[keep]
 
     # A mesh's own size, scaled by what the placement does to it.
     radius = np.array([lib.bounds[m][1] for m in mesh], np.float32)
@@ -268,7 +271,7 @@ def _prepare(tile, loader, db, lib):
     cells = {}
     for key in set(zip(ox.tolist(), oy.tolist())):
         cells[key] = np.flatnonzero((ox == key[0]) & (oy == key[1]))
-    return _TileProps(pos, mat, mesh, rgb, radius, cells)
+    return _TileProps(pos, mat, mesh, rgb, radius, cells, root)
 
 
 def collect(r, db, loader, span, budget=DEFAULT_BUDGET, progress=None,
@@ -329,17 +332,18 @@ def collect(r, db, loader, span, budget=DEFAULT_BUDGET, progress=None,
                 v = p[:, 1] - oy * CELL
                 e, n = _place_xy(u, v, step)
 
-                # The save's corner elevations lift the whole cell; the prop's
-                # own z is already in the tile's frame, the same one the ground
-                # is in.
-                fx, fy = e / CELL, n / CELL
-                base = (elev[j, i] * (1 - fx) * (1 - fy)
-                        + elev[j, i + 1] * fx * (1 - fy)
-                        + elev[j + 1, i] * (1 - fx) * fy
-                        + elev[j + 1, i + 1] * fx * fy)
-
                 east = (r.x0 + i) * CELL + e
                 north = (r.y0 + j) * CELL + n
+                # The save's relief lifts each prop by what it lifts the ground
+                # under it by, the way GetAssetsForCell does -- read at the
+                # prop's prefab, if it is in one, so the prefab goes up whole.
+                # The prop's own z is already in the tile's frame, the same one
+                # the ground is in.
+                q = tp.root[idx]
+                re, rn = _place_xy(q[:, 0] - ox * CELL, q[:, 1] - oy * CELL,
+                                   step)
+                base = elev.lift((r.x0 + i) * CELL + re,
+                                 (r.y0 + j) * CELL + rn)
             # East stays east, up stays up, and north becomes negative south,
             # which is the frame the terrain mesh is laid out in.
             pos_out.append(np.stack([east - left, p[:, 2] + base, top - north],

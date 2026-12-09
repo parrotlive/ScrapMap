@@ -20,10 +20,12 @@ which floor it is.
 
 import json
 import os
+import shutil
 import sqlite3
 import struct
 
 from . import lz4
+from . import place
 from . import smlua
 
 CELL_SIZE = 64.0          # metres per cell
@@ -54,6 +56,56 @@ def _parse_envelope(blob):
         "flags": flags,
         "payload": blob[o:o + csize],
     }
+
+
+envelope = _parse_envelope     # the same thing, under a name callers may use
+
+
+def build_envelope(uid, key, world_id, flags, payload):
+    """The five envelope fields and an LZ4 block back into a stored blob.
+
+    Nothing here is derived from the payload except its length, so a blob read
+    with :func:`envelope` and rebuilt with this function is byte-identical: uid,
+    key, worldId and flags all travel verbatim. That matters because flags is
+    not something we can compute -- it is constant per (uid, key) across every
+    row of 20 saves, so it belongs to whichever script wrote the row, and the
+    only safe thing to do with it is put back what was there.
+    """
+    if len(uid) != 16:
+        raise ValueError("uid must be 16 bytes, got %d" % len(uid))
+    if len(key) > 0xFFFF:
+        raise ValueError("key too long")
+    return b"".join((
+        bytes(uid),
+        struct.pack(">H", len(key)),
+        bytes(key),
+        struct.pack(">HBI", world_id, flags, len(payload)),
+        bytes(payload),
+    ))
+
+
+def pack_blob(raw, uid, key, world_id, flags, store=False):
+    """Raw bytes -> LZ4 -> envelope, ready to go back into a BLOB column.
+
+    ``store`` picks the literal-only encoder, which produces a valid block that
+    compresses nothing. Both are accepted by a decompressor that works from the
+    compressed size, which is all the envelope records.
+    """
+    payload = lz4.compress_store(raw) if store else lz4.compress(raw)
+    return build_envelope(uid, key, world_id, flags, payload)
+
+
+def repack_blob(blob, raw, store=False):
+    """Replace the contents of an existing blob, keeping its envelope.
+
+    This is the safe way to edit a row: everything the game filed the row under
+    stays exactly as it was, and only the bytes inside change.
+    """
+    env = _parse_envelope(blob)
+    if env is None:
+        raise ValueError("not an enveloped blob")
+    return pack_blob(raw, env["uid"], env["key"], env["worldId"],
+                     env["flags"], store)
 
 
 def unpack_blob(blob):
@@ -300,3 +352,218 @@ class SaveFile(object):
             except Exception:
                 continue
         return out
+
+
+# -- editing a save ---------------------------------------------------------
+
+# The sidecars SQLite may have left beside a save. A save the game has closed
+# cleanly has none of them, and then the copy this class works on is byte for
+# byte the file the player has; a save caught mid-write has a -wal, and copying
+# it along keeps the copy consistent instead of a few seconds stale.
+_SIDECARS = ("-wal", "-shm", "-journal")
+
+
+class SaveEditor(object):
+    """A save opened for writing -- on a copy, never on the player's own file.
+
+    A save is the only record of a world someone has played, and the game keeps
+    it open while it runs, so this makes a copy first and edits that. The copy
+    is where the edited world lives; the original is never opened for writing
+    unless ``in_place`` says so in as many words, which is a thing to ask a
+    person about rather than to decide for them.
+
+    Copy the file with the game running and you may catch a save mid-write, so
+    the game should be closed, or at least out of that world, before an edit.
+
+    Used as a context manager it commits on the way out and rolls back if
+    anything raised, so a failed edit leaves the copy as it found it.
+    """
+
+    def __init__(self, path, out=None, in_place=False):
+        if in_place:
+            if out is not None and os.path.abspath(out) != os.path.abspath(path):
+                raise ValueError("in_place edits %r; do not also name an out" % path)
+            self.path = path
+        else:
+            if not out:
+                raise ValueError(
+                    "name the file to write, or pass in_place=True to edit "
+                    "the save itself")
+            if os.path.abspath(out) == os.path.abspath(path):
+                raise ValueError("out is the save itself; pass in_place=True "
+                                 "if that is what you mean")
+            d = os.path.dirname(os.path.abspath(out))
+            if d and not os.path.isdir(d):
+                os.makedirs(d)
+            shutil.copyfile(path, out)
+            for tail in _SIDECARS:
+                if os.path.exists(path + tail):
+                    shutil.copyfile(path + tail, out + tail)
+            self.path = out
+        self.source = path
+        uri = "file:%s?mode=rw" % self.path.replace("?", "%3f").replace("#", "%23")
+        self.con = sqlite3.connect(uri, uri=True)
+        self._tables = {r[0] for r in self.con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        self.written = 0
+
+    # -- the bodies in it --------------------------------------------------
+
+    def records(self, world_id=None, ids=None):
+        """id -> :class:`smmap.place.Record` for the bodies you name.
+
+        With neither argument, every body in the save; with ``world_id``, one
+        world of it; with ``ids``, exactly those bodies, which is what moving
+        one creation wants.
+        """
+        if "RigidBody" not in self._tables:
+            return {}
+        sql = "SELECT id, data FROM RigidBody WHERE data IS NOT NULL"
+        args = []
+        if world_id is not None:
+            sql += " AND worldId = ?"
+            args.append(world_id)
+        if ids is not None:
+            ids = list(ids)
+            if not ids:
+                return {}
+            sql += " AND id IN (%s)" % ",".join("?" * len(ids))
+            args.extend(ids)
+        out = {}
+        for body_id, blob in self.con.execute(sql, args):
+            try:
+                out[body_id] = place.Record(blob)
+            except ValueError:
+                continue
+        return out
+
+    def write(self, record):
+        """Put a record back, and move its r-tree row with it.
+
+        The two have to agree: the record is what the body is, and the r-tree
+        is how the game finds it. A body written to one and not the other is a
+        body that either loads in the wrong place or never loads at all.
+        """
+        if not record.dirty:
+            return False
+        if not all(v == v and abs(v) != float("inf") for v in record.box):
+            raise ValueError("body %d has a footprint that is not a number; "
+                             "writing it would poison the r-tree" % record.id)
+        self.con.execute("UPDATE RigidBody SET data = ? WHERE id = ?",
+                         (sqlite3.Binary(record.pack()), record.id))
+        minx, maxx, miny, maxy = record.box
+        if "RigidBodyBounds" in self._tables:
+            cur = self.con.execute(
+                "UPDATE RigidBodyBounds SET minX = ?, maxX = ?, minY = ?, "
+                "maxY = ? WHERE id = ?", (minx, maxx, miny, maxy, record.id))
+            if not cur.rowcount:
+                self.con.execute(
+                    "INSERT INTO RigidBodyBounds (id, minX, maxX, minY, maxY) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (record.id, minx, maxx, miny, maxy))
+        self.written += 1
+        return True
+
+    def write_all(self, records):
+        """Write every record that has something to write. Returns how many."""
+        return sum(1 for r in records if self.write(r))
+
+    def shape_ids(self, body_ids):
+        """Every child shape id belonging to those bodies.
+
+        What a storage record points at is a child shape, not a body, so this
+        is what turns "these bodies are moving" into "these records move with
+        them".
+        """
+        ids = list(body_ids)
+        if not ids or "ChildShape" not in self._tables:
+            return set()
+        out = set()
+        for lo in range(0, len(ids), 500):        # SQLite has a variable limit
+            part = ids[lo:lo + 500]
+            out.update(r[0] for r in self.con.execute(
+                "SELECT id FROM ChildShape WHERE bodyId IN (%s)"
+                % ",".join("?" * len(part)), part))
+        return out
+
+    # -- script storage ----------------------------------------------------
+
+    def script_values(self, world_id=None, channels=None):
+        """(uid, key, channel, value) for the storage rows you name.
+
+        Decoded losslessly, because these are read in order to be written
+        again: every value carries the tag and the width it was written with,
+        so a row that comes back out unedited comes back out byte for byte.
+        """
+        out = []
+        if "ScriptData" not in self._tables:
+            return out
+        sql = "SELECT uid, key, data FROM ScriptData WHERE data IS NOT NULL"
+        args = []
+        if world_id is not None:
+            sql += " AND worldId = ?"
+            args.append(world_id)
+        for uid, key, blob in self.con.execute(sql, args):
+            key = bytes(key)
+            if key[:3] != smlua.MAGIC:
+                continue
+            try:
+                channel = smlua.loads(key)
+            except Exception:
+                continue
+            if not isinstance(channel, int) or (
+                    channels is not None and channel not in channels):
+                continue
+            raw = unpack_blob(blob)
+            if not raw:
+                continue
+            try:
+                out.append((bytes(uid), key, int(channel),
+                            smlua.loads(raw, lossless=True)))
+            except Exception:
+                continue
+        return out
+
+    def write_script(self, uid, key, value):
+        """Put a storage value back, inside the envelope the row already has.
+
+        The envelope is the row's identity to the game -- its uid, its key, the
+        world it belongs to and flags that are not ours to compute -- so it is
+        kept and only what is inside it changes.
+        """
+        row = self.con.execute(
+            "SELECT data FROM ScriptData WHERE uid = ? AND key = ?",
+            (sqlite3.Binary(uid), sqlite3.Binary(key))).fetchone()
+        if not row or row[0] is None:
+            raise ValueError("no script row under that uid and key")
+        blob = repack_blob(bytes(row[0]), smlua.dumps(value))
+        self.con.execute(
+            "UPDATE ScriptData SET data = ? WHERE uid = ? AND key = ?",
+            (sqlite3.Binary(blob), sqlite3.Binary(uid), sqlite3.Binary(key)))
+        self.written += 1
+        return True
+
+    # -- housekeeping ------------------------------------------------------
+
+    def commit(self):
+        self.con.commit()
+
+    def rollback(self):
+        self.con.rollback()
+
+    def close(self):
+        try:
+            self.con.close()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self.commit()
+        else:
+            self.rollback()
+        self.close()
+        return False

@@ -337,10 +337,13 @@ class AssetDb(object):
         path = lods[-1].get("mesh")
         if not path:
             return None
+        drop = _effect_parts(lods[-1])
+        if drop is True:
+            return None
         path = self._expand(path)
         if not os.path.isfile(path):
             return None
-        out = _read_mesh(path)
+        out = _read_mesh(path, drop=drop)
         if out is not None and cap and len(out[1]) > cap:
             out = _thin(out[0], out[1], cap)
         self._art[uuid] = out
@@ -371,6 +374,35 @@ class AssetDb(object):
         return v
 
 
+# Render materials that are not a surface of anything: the top and underside
+# of a liquid, light falling through dust, a laser, a decal laid over some
+# other surface. The game draws them see-through or not at all; drawn as
+# solid geometry each comes out a pale slab -- a cave pool's sheet of water
+# hangs out of its cave into the rock, and a lamp grows a cone of plaster.
+_EFFECTS = ("Water", "ChemicalWaterfall", "LightCone", "Laser", "MeshDecal")
+
+
+def _is_effect(material):
+    return isinstance(material, str) and material.startswith(_EFFECTS)
+
+
+def _effect_parts(lod):
+    """Which parts of one level of detail are effects rather than surfaces.
+
+    A set of the mesh's own material names to leave out, or True when that is
+    all of it. A list of parts names no material, so there it is all or none.
+    """
+    named = lod.get("subMeshMap") or {}
+    listed = lod.get("subMeshList") or []
+    mats = [(k, (v or {}).get("material")) for k, v in named.items()]
+    mats += [(None, (v or {}).get("material")) for v in listed]
+    if not mats:
+        return set()
+    if all(_is_effect(m) for _, m in mats):
+        return True
+    return {k for k, m in mats if k is not None and _is_effect(m)}
+
+
 def _face_index(field, n):
     """One vertex index out of an .obj face field.
 
@@ -391,14 +423,18 @@ def _face_index(field, n):
     return None
 
 
-def _read_mesh(path):
-    """(vertices, triangles) from a collision mesh in either format it uses."""
+def _read_mesh(path, drop=None):
+    """(vertices, triangles) from a mesh in either format it uses.
+
+    ``drop`` names materials of an FBX whose parts are left out.
+    """
     if os.path.splitext(path)[1].lower() == ".fbx":
         try:
             subs = fbx.read(path, want_uv=False)
         except Exception:
             return None
-        subs = [s for s in subs if len(s.pos) and len(s.tris)]
+        subs = [s for s in subs if len(s.pos) and len(s.tris)
+                and not (drop and s.material in drop)]
         if not subs:
             return None
         # A collision mesh may still be several nodes -- a pier is its deck and

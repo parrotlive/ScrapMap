@@ -35,6 +35,16 @@ CAVE_FLOOR_RGB = (104, 94, 84)
 DEPTH_LOW_RGB = (96, 112, 140)
 DEPTH_HIGH_RGB = (150, 126, 96)
 
+# What the player dug out themselves, laid over the rock it was dug from. A
+# hue no rock in the game comes near -- the Mining Hub's floor is orange and
+# the Onboarding's is salmon, and an orange mark vanished into both -- and
+# hatched as well as tinted, so it reads over whatever it was dug from. The
+# same on the plan and in the 3D page, where it is a switch.
+DUG_RGB = (255, 50, 150)
+# The hatching: a stripe this many metres wide in every DUG_PERIOD.
+DUG_STRIPE = 3.0
+DUG_PERIOD = 8.0
+
 # The world has a water plane at z = 0; anything below it reads as water.
 WATER_SHALLOW_RGB = (74, 141, 168)
 WATER_DEEP_RGB = (24, 61, 104)

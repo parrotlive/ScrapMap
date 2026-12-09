@@ -8,6 +8,7 @@ __pycache__/
 *_3d.html
 *_floor_*.html
 *_floor_*.png
+design.md
 preview/
 
 # build_exe.py: the build environment, PyInstaller's scratch, and the 30 MB
@@ -16,3 +17,8 @@ build/
 dist/
 *.spec
 ScrapMap.exe
+
+# Local agent state: settings, transcripts, scratch worktrees and notes.
+.claude/
+.serena/
+CLAUDE.md

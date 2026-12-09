@@ -41,16 +41,32 @@ def safe_name(name):
                    for c in name).strip() or "world"
 
 
-def default_path(folder, save_name, png=False, three_d=False):
+def named(name):
+    """A name you gave the map, as a file stem: no folder, no extension.
+
+    Empty means none was given, and the world's own name is used instead.
+    """
+    name = os.path.basename((name or "").strip())
+    root, ext = os.path.splitext(name)
+    if ext.lower() in (".html", ".htm", ".png"):
+        name = root
+    return safe_name(name) if name.strip() else ""
+
+
+def default_path(folder, save_name, png=False, three_d=False, name=""):
+    """Where a world's map goes. ``name``, if given, is what you called it and
+    stands in for the world's name (see :func:`named`)."""
+    stem = named(name)
     if three_d:
-        return os.path.join(folder, safe_name(save_name) + "_3d.html")
-    return os.path.join(folder, safe_name(save_name) + "_map"
+        return os.path.join(folder, (stem or safe_name(save_name)) + "_3d.html")
+    return os.path.join(folder, (stem or safe_name(save_name) + "_map")
                         + (".png" if png else ".html"))
 
 
-def floor_path(folder, save_name, label, png=False, three_d=False):
+def floor_path(folder, save_name, label, png=False, three_d=False, name=""):
     """Where one underground floor's page goes, beside the surface map."""
-    stem = "%s_floor_%s" % (safe_name(save_name), safe_name(str(label)))
+    stem = "%s_floor_%s" % (named(name) or safe_name(save_name),
+                            safe_name(str(label)))
     if three_d:
         return os.path.join(folder, stem + "_3d.html")
     return os.path.join(folder, stem + (".png" if png else ".html"))
@@ -67,7 +83,27 @@ def write_map(path, img, r, cd, info, save, png=False, floors=None, saved=None):
 
 def write_map3d(path, r, cd, info, save, db=None, objects=False,
                 budget=None, progress=None, floors=None, saved=None):
-    """Write the solid view of the same render. Needs render(fields=True).
+    """Write the solid view of the same render, as a page.
+
+    The page and the window are the same world: both are built from what
+    :func:`solid_payload` returns, so there is one place where a render becomes
+    something you can fly around and two ways of showing it.
+    """
+    from . import viewer3d
+
+    p = solid_payload(r, cd, info, save, db=db, objects=objects,
+                      budget=budget, progress=progress, saved=saved)
+    viewer3d.write_html(path, p["colour"], p["height"], p["meta"], p["stats"],
+                        save.name,
+                        "Scrap Mechanic survival world  ·  1 cell = 64 m",
+                        prop=p["prop"], objects=p["objects"],
+                        places=p["places"], floors=floors)
+    return path
+
+
+def solid_payload(r, cd, info, save, db=None, objects=False,
+                  budget=None, progress=None, saved=None):
+    """Everything the solid view needs. Needs render(fields=True).
 
     Nothing here re-reads the save or the game: the 3D page is made out of the
     very same render the flat map is made of, only taken a step earlier, before
@@ -79,7 +115,6 @@ def write_map3d(path, r, cd, info, save, db=None, objects=False,
     from . import objects3d
     from . import poi
     from . import terrain3d
-    from . import viewer3d
 
     if r.albedo is None:
         raise RuntimeError("the render did not keep its fields; "
@@ -101,7 +136,7 @@ def write_map3d(path, r, cd, info, save, db=None, objects=False,
     colour = terrain3d.colour_texture(r)
 
     stats = _world_stats(r, cd, info, save, saved)
-    stats.insert(4, ("relief", "%.0f to %.0f m" % (meta["lo"], meta["hi"])))
+    stats.insert(4, ("relief", relief(meta["lo"], meta["hi"])))
     if solid is not None:
         s = solid["stats"]
         stats.append(("objects", "%s of %s placed"
@@ -112,21 +147,29 @@ def write_map3d(path, r, cd, info, save, db=None, objects=False,
     if places:
         stats.append(("places", "%d in %d kinds"
                       % (len(places), len(poi.summary(places)))))
-    viewer3d.write_html(path, colour, height, meta, stats, save.name,
-                        "Scrap Mechanic survival world  ·  1 cell = 64 m",
-                        prop=prop, objects=solid, places=places, floors=floors)
-    return path
+    return {"colour": colour, "height": height, "meta": meta, "prop": prop,
+            "objects": solid, "places": places, "stats": stats}
+
+
+def relief(lo, hi):
+    """A range of heights in whole metres. Rounded first, so a floor that
+    starts a hair under zero does not start at minus zero."""
+    return "%d to %d m" % (int(round(lo)), int(round(hi)))
+
+
+def _frame(r, span):
+    """Where the solid viewer puts its origin, in world metres: the middle of
+    the padded extent the terrain mesh covers. East stays east, height stays
+    height and north becomes negative south, measured from here."""
+    return r.x0 * 64.0 + span[0] * 0.5, (r.y1 + 1) * 64.0 - span[1] * 0.5
 
 
 def _placed(places, r, span):
     """Put each place where the solid viewer lays the world out.
 
-    The same frame objects3d puts the props in: east stays east, height stays
-    height, and north becomes negative south, all measured from the middle of
-    the padded extent the terrain mesh covers.
+    The same frame objects3d puts the props in, and the caves.
     """
-    left = r.x0 * 64.0 + span[0] * 0.5
-    top = (r.y1 + 1) * 64.0 - span[1] * 0.5
+    left, top = _frame(r, span)
     for p in places:
         p["x"] = round((p["cx"] + 0.5) * 64.0 - left, 2)
         p["z"] = round(top - (p["cy"] + 0.5) * 64.0, 2)
@@ -233,7 +276,7 @@ def _write_viewer(path, img, r, cd, info, save, floors=None, saved=None):
 # -- the underground ------------------------------------------------------
 
 
-def lift_for(save, found, here=None, three_d=False):
+def lift_for(save, found, here=None, three_d=False, name=""):
     """The lift panel for a world: the surface, then every floor under it.
 
     All eight floors are listed whether or not this save has been down to them,
@@ -243,10 +286,12 @@ def lift_for(save, found, here=None, three_d=False):
     """
     from . import underground
 
+    given = name           # the loop below has floor names of its own
     rows = [{
         "label": "S",
         "name": "Surface",
-        "href": os.path.basename(default_path("", save.name, three_d=three_d)),
+        "href": os.path.basename(default_path("", save.name, three_d=three_d,
+                                              name=given)),
         "here": here is None,
     }]
     by_depth = {f.depth: f for f in found}
@@ -256,7 +301,8 @@ def lift_for(save, found, here=None, three_d=False):
             "label": label,
             "name": name if f is not None else "",
             "href": ("" if f is None else os.path.basename(
-                floor_path("", save.name, label, three_d=three_d))),
+                floor_path("", save.name, label, three_d=three_d,
+                           name=given))),
             "here": here is not None and f is not None and f.depth == here.depth,
         })
     return rows
@@ -271,7 +317,7 @@ def _floor_subtitle(floor):
             % floor.label)
 
 
-def _floor_stats(r, floor, info, save, saved=None):
+def _floor_stats(r, floor, info, save, saved=None, rock=None):
     """The facts about one floor, which are not the facts about a world."""
     from . import underground
 
@@ -284,7 +330,7 @@ def _floor_stats(r, floor, info, save, saved=None):
         ("size", "%d x %d cells" % (r.w, r.h)),
         ("area", "%.1f x %.1f km" % (r.w * 64 / 1000.0, r.h * 64 / 1000.0)),
         ("dug out", "%.0f%% (%.2f km²)" % (100.0 * share, km2 * share)),
-        ("relief", "%.0f to %.0f m" % (r.floor_lo, r.floor_hi)),
+        ("relief", relief(r.floor_lo, r.floor_hi)),
         ("headroom", "%.0f m to the roof" % r.ceiling),
         ("tiles", "%d laid, %d kinds" % (sum(r.used.values()), len(r.used))),
         ("saved", human_age(save.mtime)),
@@ -295,15 +341,27 @@ def _floor_stats(r, floor, info, save, saved=None):
                          % (len(floor.tunnels), metres / 1000.0)))
     if floor.spawners:
         stats.insert(6, ("spawners", "%d" % floor.spawners))
+    if rock is not None:
+        # Measured in the rock rather than off the plan: a cavern counts for
+        # its height as well as its floor, and a cave under a cave counts.
+        air = rock.air()
+        if air is not None:
+            stats.insert(4, ("open space", "%s m³" % format(air, ",d")))
+        if rock.changed:
+            stats.insert(5, ("you dug", "%s voxels changed"
+                             % format(rock.changed, ",d")))
     if r.props:
         stats.append(("structures", "%s drawn" % format(r.props, ",d")))
     stats += _saved_stats(saved)
     return stats
 
 
-def _floor_legend(r, floor):
+def _floor_legend(r, floor, materials=None):
     from . import underground
 
+    plan = getattr(r, "plan", None)
+    if plan is not None and materials is not None:
+        return _rock_legend(r, plan, materials)
     legend = [("Bedrock", palette.BEDROCK_RGB),
               ("Cave floor", palette.CAVE_FLOOR_RGB)]
     seen = []
@@ -321,8 +379,56 @@ def _floor_legend(r, floor):
     return legend
 
 
+def _rock_legend(r, plan, materials):
+    """What the floors of a plan drawn from the rock are made of, the most of
+    it first, then what the tiles put on top."""
+    import numpy as np
+    from . import voxelmats
+
+    legend = [("Solid rock", palette.BEDROCK_RGB)]
+    dug = plan.dug
+    if dug.any():
+        n = np.bincount(plan.mat[dug].astype(np.intp), minlength=8)[:8]
+        for m in np.argsort(-n)[:6]:
+            if n[m] < 0.01 * dug.sum():
+                break
+            rgb = tuple(int(round(c)) for c in materials.rgb[m, voxelmats.FLOOR])
+            legend.append((voxelmats.pretty(materials.names[m]), rgb))
+    if r.mine is not None and r.mine.any():
+        legend.append(("Your digging", palette.DUG_RGB))
+    if r.water_mask is not None and r.water_mask.any():
+        legend.append(("Water", palette.WATER_SHALLOW_RGB))
+    if r.props:
+        legend += [("Buildings", assets.CATEGORY_RGB["build"]),
+                   ("Rocks", assets.CATEGORY_RGB["rock"])]
+    return legend
+
+
+def _focus(r, w, h, margin=0.08):
+    """Where on a floor's plan the workings are, as [x, y, w, h] in its
+    pixels with a margin round them, or None when they fill most of it
+    anyway. The Mining Hub is two kilometres of rock a side with its
+    workings in the middle of it, and fitting the whole of the floor drew
+    them a third of the size they could be."""
+    import numpy as np
+
+    dug = getattr(r, "dug", None)
+    if dug is None or not dug.any() or dug.shape != (h, w):
+        return None
+    rows = np.flatnonzero(dug.any(axis=1))
+    cols = np.flatnonzero(dug.any(axis=0))
+    y0, y1 = int(rows[0]), int(rows[-1]) + 1
+    x0, x1 = int(cols[0]), int(cols[-1]) + 1
+    pad = int(round(max(x1 - x0, y1 - y0) * margin))
+    x0, y0 = max(0, x0 - pad), max(0, y0 - pad)
+    x1, y1 = min(w, x1 + pad), min(h, y1 + pad)
+    if (x1 - x0) * (y1 - y0) > 0.7 * w * h:
+        return None
+    return [x0, y0, x1 - x0, y1 - y0]
+
+
 def write_floor(path, img, r, floor, info, save, png=False, floors=None,
-                saved=None):
+                saved=None, rock=None, materials=None):
     """One underground floor as a flat page, laid out like the surface map."""
     from . import poi
 
@@ -331,7 +437,7 @@ def write_floor(path, img, r, floor, info, save, png=False, floors=None,
         return path
     mine = _saved_places(saved, r)
     places = poi.underground(floor, r) + mine
-    stats = _floor_stats(r, floor, info, save, saved)
+    stats = _floor_stats(r, floor, info, save, saved, rock=rock)
     if places:
         stats.append(("places", "%d in %d kinds"
                       % (len(places), len(poi.summary(places)))))
@@ -340,19 +446,89 @@ def write_floor(path, img, r, floor, info, save, png=False, floors=None,
             "yours": _yours(mine),
             # This is a floor, so a place is worth listing by how deep it is.
             "floors": True}
-    viewer.write_html(path, img, meta, stats, _floor_legend(r, floor),
+    focus = _focus(r, img.width, img.height)
+    if focus is not None:
+        meta["focus"] = focus
+    viewer.write_html(path, img, meta, stats,
+                      _floor_legend(r, floor, materials),
                       floor_title(save, floor), _floor_subtitle(floor),
                       places=places, floors=floors)
     return path
 
 
+# How many triangles of cave a page carries. A floor whose surface would come
+# to more is meshed at two metres a sample, or four, until it fits: the Mining
+# Hub comes in at two, the onboarding floor whole. A browser on a laptop draws
+# this many at a comfortable frame rate, and the page stays under ten MB.
+CAVE_BUDGET = 1600000
+
+
+def cave_mesh(rock, materials, budget=CAVE_BUDGET, step=None):
+    """A floor's rock as a surface, at the finest step the budget allows."""
+    from . import caves3d
+
+    if step is None:
+        step = caves3d.choose_step(rock, budget)
+    return caves3d.build(rock, materials, step=step)
+
+
 def write_floor3d(path, r, floor, info, save, db=None, objects=False,
-                  budget=None, progress=None, floors=None, saved=None):
-    """The same floor standing up, which is the only way to see it stacked."""
+                  budget=None, progress=None, floors=None, saved=None,
+                  rock=None, materials=None, cave_budget=CAVE_BUDGET,
+                  cave_step=None):
+    """The same floor standing up, which is the only way to see it stacked.
+
+    With ``rock`` (voxels.build) the floor is drawn as what it is, the surface
+    of the caves, coloured by ``materials`` (voxelmats); without it, as the
+    plan draped over the heights of its floors.
+    """
+    from . import caves3d
+    from . import viewer3d
+
+    p = _floor_parts(r, floor, info, save, db=db, objects=objects,
+                     budget=budget, progress=progress, saved=saved, rock=rock,
+                     materials=materials, cave_budget=cave_budget,
+                     cave_step=cave_step)
+    caves = None
+    if p["mesh"] is not None:
+        left, top = p["frame"]
+        caves = caves3d.page_payload(p["mesh"], left, top, materials)
+    viewer3d.write_html(path, p["colour"], p["height"], p["meta"], p["stats"],
+                        floor_title(save, floor), _floor_subtitle(floor),
+                        prop=p["prop"], objects=p["solid"], places=p["places"],
+                        floors=floors, sky=viewer3d.CAVERN_SKY, caves=caves)
+    return path
+
+
+def floor_payload(r, floor, info, save, db=None, objects=False, budget=None,
+                  progress=None, saved=None, rock=None, materials=None,
+                  cave_budget=CAVE_BUDGET, cave_step=None):
+    """Everything the window needs to fly one floor: what solid_payload
+    gives for the surface, and the caves. Needs render(fields=True)."""
+    from . import caves3d
+
+    p = _floor_parts(r, floor, info, save, db=db, objects=objects,
+                     budget=budget, progress=progress, saved=saved, rock=rock,
+                     materials=materials, cave_budget=cave_budget,
+                     cave_step=cave_step)
+    caves = None
+    if p["mesh"] is not None:
+        left, top = p["frame"]
+        caves = caves3d.window_arrays(p["mesh"], left, top)
+    meta = dict(p["meta"], floor="%s  (%s)" % (floor.label, floor.name))
+    return {"colour": p["colour"], "height": p["height"], "meta": meta,
+            "prop": p["prop"], "objects": p["solid"], "places": p["places"],
+            "stats": p["stats"], "caves": caves}
+
+
+def _floor_parts(r, floor, info, save, db=None, objects=False, budget=None,
+                 progress=None, saved=None, rock=None, materials=None,
+                 cave_budget=CAVE_BUDGET, cave_step=None):
+    """What a floor's page and its window are both made of, in the frame the
+    viewers share: the land, the objects, the places, the cave mesh."""
     from . import objects3d
     from . import poi
     from . import terrain3d
-    from . import viewer3d
 
     if r.albedo is None:
         raise RuntimeError("the render did not keep its fields; "
@@ -369,14 +545,36 @@ def write_floor3d(path, r, floor, info, save, db=None, objects=False,
     mine = _saved_places(saved, r)
     places = _placed(poi.underground(floor, r) + mine, r, span)
     # Rock nobody dug has no surface to draw, so it is cut out rather than
-    # laid over the top of everything as a lid.
+    # laid over the top of everything as a lid. With the rock meshed, the
+    # mesh is the floor, and the land is left to draw only what the mesh
+    # cannot: a floor tile's own ground, where it is open to the air.
+    void = ~r.dug
+    sink = None
+    if rock is not None and materials is not None and r.land is not None:
+        void = ~r.land
+        pooled = getattr(r, "pooled", None)
+        if pooled is not None and pooled.any():
+            # A pool on the rock's own floor is drawn by the land pass, which
+            # is the only one that knows about water; the ground under it is
+            # let down out of the way, so the mesh stays the floor it lies on.
+            void = void & ~pooled
+            sink = pooled & ~r.land
     height, meta = terrain3d.payload(r, r.cd, objects=solid is not None,
-                                     void=~r.dug)
+                                     void=void, sink=sink)
     meta["yours"] = _yours(mine)
     prop = terrain3d.prop_texture(r) if solid is not None else None
     colour = terrain3d.colour_texture(r)
 
-    stats = _floor_stats(r, floor, info, save, saved)
+    mesh = None
+    if rock is not None and materials is not None:
+        mesh = cave_mesh(rock, materials, cave_budget, step=cave_step)
+        if not mesh.triangles:
+            mesh = None
+
+    stats = _floor_stats(r, floor, info, save, saved, rock=rock)
+    if mesh is not None:
+        stats.append(("surface", "%s triangles, %d m a sample"
+                      % (format(mesh.triangles, ",d"), mesh.step)))
     if solid is not None:
         s = solid["stats"]
         stats.append(("objects", "%s of %s placed"
@@ -384,8 +582,6 @@ def write_floor3d(path, r, floor, info, save, db=None, objects=False,
     if places:
         stats.append(("places", "%d in %d kinds"
                       % (len(places), len(poi.summary(places)))))
-    viewer3d.write_html(path, colour, height, meta, stats,
-                        floor_title(save, floor), _floor_subtitle(floor),
-                        prop=prop, objects=solid, places=places, floors=floors,
-                        sky=viewer3d.CAVERN_SKY)
-    return path
+    return {"solid": solid, "places": places, "height": height, "meta": meta,
+            "prop": prop, "colour": colour, "mesh": mesh,
+            "frame": _frame(r, span), "stats": stats}

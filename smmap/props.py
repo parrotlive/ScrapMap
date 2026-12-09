@@ -34,13 +34,18 @@ def _matrices(rot, scale):
 class Placements(object):
     """Props in one frame: uuids, positions, rotate-and-scale matrices, tints."""
 
-    __slots__ = ("uuid", "pos", "mat", "tint")
+    __slots__ = ("uuid", "pos", "mat", "tint", "root")
 
-    def __init__(self, uuid, pos, mat, tint):
+    def __init__(self, uuid, pos, mat, tint, root=None):
         self.uuid = uuid
         self.pos = pos
         self.mat = mat
         self.tint = tint
+        # Where in the document each prop's outermost prefab stands, or the
+        # prop itself if it is in none: the game lifts a whole prefab by the
+        # ground at that one point (rootPrefabCenterPosition), so a building
+        # on a slope stays a building.
+        self.root = pos[:, :2] if root is None else root
 
     def __len__(self):
         return len(self.uuid)
@@ -50,7 +55,9 @@ class Placements(object):
         return Placements(self.uuid,
                           pos + self.pos @ mat.T,
                           np.einsum("ij,njk->nik", mat, self.mat),
-                          self.tint)
+                          self.tint,
+                          np.broadcast_to(np.asarray(pos, np.float32)[:2],
+                                          (len(self.uuid), 2)))
 
 
 EMPTY = Placements([], np.zeros((0, 3), np.float32),
@@ -66,7 +73,8 @@ def _join(parts):
     return Placements([u for p in parts for u in p.uuid],
                       np.concatenate([p.pos for p in parts]),
                       np.concatenate([p.mat for p in parts]),
-                      [t for p in parts for t in p.tint])
+                      [t for p in parts for t in p.tint],
+                      np.concatenate([p.root for p in parts]))
 
 
 class PropLoader(object):

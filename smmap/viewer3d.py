@@ -180,6 +180,12 @@ PAGE = r"""<!doctype html>
   .prow.done .nm { text-decoration:line-through; color:#5c5c58; }
   .prow .d { margin-left:auto; color:#5c5c58; font-size:10px; flex:none;
        font-variant-numeric:tabular-nums; }
+  /* The rock a floor is made of, under the stats: the same rows as the legend,
+     but there is nothing to tick, so they do not behave like buttons. */
+  #rock { margin-top:12px; padding-top:10px; border-top:1px solid var(--line); }
+  #rock .sub { margin-bottom:6px; }
+  #rock .krow { cursor:default; margin:0; }
+  #rock .krow:hover { color:var(--dim); }
   #cats { margin:-4px 0 10px; }
   #cats .krow { display:flex; align-items:center; gap:9px; margin:0;
        padding:2px 0; }
@@ -235,6 +241,7 @@ PAGE = r"""<!doctype html>
   <div class="pad">
     <p class="sub">__SUBTITLE__</p>
     <div id="stats">__STATS__</div>
+    <div id="rock" hidden><p class="sub">Rock</p></div>
   </div>
 </div>
 
@@ -252,9 +259,9 @@ PAGE = r"""<!doctype html>
 </div>
 
 <div class="panel pad" id="ctl" hidden>
-  <label><span class="row"><span>Sun direction</span><b id="azOut">315&deg;</b></span>
+  <label><span class="row"><span id="azLabel">Sun direction</span><b id="azOut">315&deg;</b></span>
     <input id="az" type="range" min="0" max="359" value="315"></label>
-  <label><span class="row"><span>Sun height</span><b id="elOut">38&deg;</b></span>
+  <label><span class="row"><span id="elLabel">Sun height</span><b id="elOut">38&deg;</b></span>
     <input id="el" type="range" min="2" max="88" value="38"></label>
   <label><span class="row"><span>Relief</span><b id="exOut">1.0&times;</b></span>
     <input id="ex" type="range" min="5" max="60" value="10"></label>
@@ -267,8 +274,19 @@ PAGE = r"""<!doctype html>
   <label class="check"
          title="When the view cannot keep up, give back detail until it can -- the ground first, then how far the small objects carry, then the shadows. Nothing is thrown away: it all comes back when the view is still again.">
     <input id="autoperf" type="checkbox" checked> Performance mode</label>
-  <label class="check"><input id="shadows" type="checkbox" checked> Shadows</label>
+  <label class="check" id="shadowRow"><input id="shadows" type="checkbox" checked> Shadows</label>
   <label class="check"><input id="wet" type="checkbox" checked> Water</label>
+  <label class="check" id="cutawayRow" hidden
+         title="Every cave is drawn from the air side only, so from above its roof is not there and its floor shows. Off, you see the rock from outside, dark.">
+    <input id="cutaway" type="checkbox" checked> Cutaway</label>
+  <label class="check" id="tintRow" hidden><input id="tint" type="checkbox" checked>
+    Depth tint</label>
+  <label class="check" id="mineRow" hidden><input id="mine" type="checkbox" checked>
+    Your digging</label>
+  <label id="cutRow" hidden
+         title="Slice everything off above this height. [ and ] move it four metres.">
+    <span class="row"><span>Cut above</span><b id="cutOut">off</b></span>
+    <input id="cut" type="range" min="0" max="1" step="1" value="1"></label>
   <label class="check" id="objRow" hidden><input id="objs" type="checkbox" checked>
     Objects</label>
   <div id="cats" hidden></div>
@@ -302,6 +320,11 @@ const WORLD_KEY = __WORLD_KEY__;
 /* The map colour each object category is drawn as, so the legend's dots match
    what is actually on the ground. */
 const CAT_RGB = __CAT_RGB__;
+/* A floor of the underground, as the rock itself: the meta says how the mesh is
+   packed and the blob is one zlib stream of it. Both are null for the surface,
+   and the page is then exactly what it always was. */
+const CAVE = __CAVE__;
+const CAVE_BLOB = __CAVE_BLOB__;
 
 /* ---------------------------------------------------------------- matrices */
 /* Just enough 4x4 to place a camera and to turn a pixel back into a ray. */
@@ -394,6 +417,7 @@ uniform ivec2 uTexSize;
 uniform vec2 uRange;        /* lowest height, and the span above it */
 uniform vec2 uSpan;         /* what the map covers on the ground, in metres */
 uniform float uExag;
+uniform float uCut;         /* metres, unexaggerated; huge when there is no cut */
 
 float solidTexel(ivec2 p) {
   p = clamp(p, ivec2(0), uTexSize - 1);
@@ -562,6 +586,7 @@ precision highp float;
 precision highp int;
 ` + COMMON + SKY + `
 uniform sampler2D uColour;
+uniform float uRelief;      /* metres of fine relief per unit of colour alpha */
 uniform sampler2D uShadow;
 uniform vec3 uEye;
 uniform float uFog;
@@ -573,15 +598,37 @@ out vec4 frag;
 void main() {
   /* Rock nobody dug is not a surface; there is simply nothing here. */
   if (voidAt(vUv)) discard;
+  if (vWorld.y / uExag > uCut) discard;
   /* The normal comes from the height field rather than from the mesh, so the
      lighting keeps its detail however coarsely the land is tessellated. */
   vec2 e = 1.0 / vec2(uTexSize);
   float m = uSpan.x / float(uTexSize.x);
   float hx = (solidAt(vUv + vec2(e.x, 0.0)) - solidAt(vUv - vec2(e.x, 0.0)));
   float hz = (solidAt(vUv + vec2(0.0, e.y)) - solidAt(vUv - vec2(0.0, e.y)));
-  vec3 n = normalize(vec3(-hx * uExag, 2.0 * m, -hz * uExag));
+  /* And the relief finer than that, from the colour's alpha, a metre a texel
+     at fine. Far off the mipmaps smooth it away, which is what it should do. */
+  vec2 c = 1.0 / vec2(textureSize(uColour, 0));
+  float mc = uSpan.x * c.x;
+  float rx = texture(uColour, vUv + vec2(c.x, 0.0)).a
+           - texture(uColour, vUv - vec2(c.x, 0.0)).a;
+  float rz = texture(uColour, vUv + vec2(0.0, c.y)).a
+           - texture(uColour, vUv - vec2(0.0, c.y)).a;
+  vec2 slope = vec2(hx, hz) / (2.0 * m) + vec2(rx, rz) * uRelief / (2.0 * mc);
+  vec3 n = normalize(vec3(-slope.x * uExag, 1.0, -slope.y * uExag));
 
-  vec3 albedo = texture(uColour, vUv).rgb;
+  /* Close up a texel of colour covers many pixels, and filtering it smears
+     every edge on the map across all of them -- a path or the rim of a pond
+     goes to mush. The flat map shows its pixels as squares once you are in
+     that close, and so does this: the colour is read from the middle of its
+     texel and blended only across the last screen pixel at its edge, so the
+     squares are sharp and do not crawl. Further off, where a texel is smaller
+     than a pixel, it is the ordinary filtered read. */
+  vec2 cs = vec2(textureSize(uColour, 0));
+  vec2 tc = vUv * cs;
+  vec2 seam = floor(tc + 0.5);
+  vec2 px = clamp(fwidth(tc), vec2(1e-4), vec2(1.0));
+  tc = seam + clamp((tc - seam) / px, -0.5, 0.5);
+  vec3 albedo = textureGrad(uColour, tc / cs, dFdx(vUv), dFdy(vUv)).rgb;
   float sun = max(dot(n, uSun), 0.0);
   float shade = mix(1.0, texture(uShadow, vUv).r, uShadowOn);
   /* Sky above and bounced ground below: cheap, and it keeps the shaded side of
@@ -695,6 +742,7 @@ out vec4 frag;
 
 void main() {
   if (vLevel < -1e8) discard;
+  if (vWorld.y / uExag > uCut) discard;
   float depth = vLevel - solidAt(vUv);
   /* A finger's depth of water over a beach is not water, it is the rounding
      between two grids that were never going to agree to the millimetre. */
@@ -790,6 +838,7 @@ in vec3 vWorld;
 in vec3 vRgb;
 out vec4 frag;
 void main() {
+  if (vWorld.y / uExag > uCut) discard;
   /* A collision hull is flat-faced and closed, so the normal is the facet's
      own -- taken from how the world position changes across the pixel, which
      costs no buffer -- turned to face whoever is looking at it. */
@@ -807,6 +856,114 @@ void main() {
   vec3 toEye = vWorld - uEye;
   float d = length(toEye) * uFog;
   frag = vec4(mix(lit, skyColour(normalize(toEye)), 1.0 - exp(-d * d)), 1.0);
+}`;
+
+/* The rock of a floor, as the mesh caves3d made of it. Every triangle is wound
+ * anticlockwise seen from the air, so with back faces culled a cave's roof is
+ * gone from above and its floor shows: that is the cutaway, and it costs
+ * nothing but a state flag. Position is the box the mesh sits in, quantised to
+ * sixteen bits, which is why it is scaled by uSpan3 here rather than arriving
+ * in metres. The relief scales the height the way the objects' is scaled, and
+ * the normal is corrected by the inverse so it stays a normal. */
+const CAVE_VS = `#version 300 es
+precision highp float;
+precision highp int;
+uniform mat4 uVP;
+uniform vec3 uLo;
+uniform vec3 uSpan3;
+uniform float uExag;
+in vec3 aPos;
+in vec3 aNormal;
+in float aAo;
+in vec3 aRgb;
+in float aFlags;
+out vec3 vWorld;
+out vec3 vNormal;
+out float vAo;
+out vec3 vRgb;
+out float vMine;
+void main() {
+  vec3 w = uLo + aPos * uSpan3;
+  vWorld = vec3(w.x, w.y * uExag, w.z);
+  vNormal = normalize(vec3(aNormal.x, aNormal.y / uExag, aNormal.z));
+  vAo = aAo;
+  vRgb = aRgb;
+  vMine = aFlags;
+  gl_Position = uVP * vec4(vWorld, 1.0);
+}`;
+
+const CAVE_FS = `#version 300 es
+precision highp float;
+precision highp int;
+` + SKY + `
+uniform vec3 uEye;
+uniform float uFog;
+uniform float uExag;
+uniform float uCut;
+uniform float uTint;
+uniform float uMine;
+uniform vec2 uLowHigh;      /* the lowest and highest rock, in metres */
+in vec3 vWorld;
+in vec3 vNormal;
+in float vAo;
+in vec3 vRgb;
+in float vMine;
+out vec4 frag;
+
+/* The flat plan's own tint: colder low down, warmer high up, each end divided
+   by its mean so that it shifts the hue and leaves the brightness alone. */
+__DUG__
+const vec3 TINT_LO = vec3(96.0, 112.0, 140.0) / 116.0;
+const vec3 TINT_HI = vec3(150.0, 126.0, 96.0) / 124.0;
+
+void main() {
+  float h = vWorld.y / uExag;
+  float px = fwidth(h);
+  if (h > uCut) discard;
+
+  vec3 albedo = vRgb;
+  if (uTint > 0.5) {
+    float t = clamp((h - uLowHigh.x) / max(uLowHigh.y - uLowHigh.x, 1e-3),
+                    0.0, 1.0);
+    albedo *= 0.5 + mix(TINT_LO, TINT_HI, t) * 0.5;
+  }
+  if (uMine > 0.5 && vMine > 0.5) {
+    /* Hatched as well as tinted, the same as the plan, so it reads over any
+       rock: stripes a few metres apart across the ground. */
+    float along = mod(vWorld.x + vWorld.z, DUG_PERIOD);
+    albedo = mix(albedo, DUG_RGB, along < DUG_STRIPE ? 0.7 : 0.35);
+  }
+
+  vec3 toEye = vWorld - uEye;
+  vec3 lit;
+  if (!gl_FrontFacing) {
+    /* Only seen with the cutaway off: the back of the rock, which is not lit
+       because the light is on the other side of it. */
+    lit = albedo * 0.15;
+  } else {
+    vec3 n = normalize(vNormal);
+    /* Lit the way the land and the objects are, so that a rock pillar the
+       tile placed and the rock wall it stands against read as one rock; only
+       the openness is the cave's own. A shut-in crack gets little of the sky
+       and less of the light. */
+    float key = max(dot(n, uSun), 0.0);
+    vec3 ambient = mix(vec3(0.19, 0.18, 0.16), vec3(0.34, 0.40, 0.50),
+                       0.5 + 0.5 * n.y);
+    /* A lamp on the eye, so that what you are looking at is lit however the
+       light is turned -- a wall facing away from it would be black. */
+    float dist = length(toEye);
+    float lamp = max(dot(n, -toEye / max(dist, 1e-3)), 0.0)
+               / (1.0 + dist * dist * 0.000004);
+    lit = albedo * (ambient * mix(0.35, 1.0, vAo)
+                    + vec3(1.05, 0.98, 0.86) * key * mix(0.6, 1.0, vAo)
+                    + vec3(0.95, 0.9, 0.8) * 0.28 * lamp);
+  }
+
+  float d = length(toEye) * uFog;
+  lit = mix(lit, skyColour(normalize(toEye)), 1.0 - exp(-d * d));
+  /* The section line: the rock within a pixel or two under the cut. */
+  if (uCut < 1e8 && uCut - h < 1.5 * px) lit = mix(lit, vec3(1.0, 0.0, 0.0), 0.7);
+  frag = vec4(lit, 1.0);
 }`;
 
 /* --------------------------------------------------------------- the world */
@@ -872,6 +1029,38 @@ function bytes(b64) {
   for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
   return a;
 }
+/* The cave payload, read the way caves3d.read_payload reads it. Positions and
+ * indices are stored as differences, which compress far better; summing them
+ * back gives the sixteen-bit positions (modulo 65536, which is how they were
+ * differenced) and the vertex indices. The sections are views into the one
+ * buffer, so nothing is copied that does not have to be. */
+function unpackCave(raw, meta) {
+  const n = meta.vertices, t = meta.triangles, off = meta.offsets;
+  const dp = new Int16Array(raw, off.pos, 3 * n);
+  const pos = new Uint16Array(3 * n);
+  let a = 0, b = 0, c = 0;
+  for (let i = 0; i < 3 * n; i += 3) {
+    a = (a + dp[i]) & 0xFFFF; b = (b + dp[i + 1]) & 0xFFFF; c = (c + dp[i + 2]) & 0xFFFF;
+    pos[i] = a; pos[i + 1] = b; pos[i + 2] = c;
+  }
+  const di = new Int32Array(raw, off.index, 3 * t);
+  const index = new Uint32Array(3 * t);
+  let s = 0;
+  for (let i = 0; i < 3 * t; i++) { s += di[i]; index[i] = s; }
+  const flags = new Uint8Array(raw, off.flags, n);
+  let mine = false;
+  for (let i = 0; i < n; i++) if (flags[i] & 1) { mine = true; break; }
+  return {
+    pos, index, mine, flags,
+    normal: new Int8Array(raw, off.normal, 3 * n),
+    ao: new Uint8Array(raw, off.ao, n),
+    rgb: new Uint8Array(raw, off.rgb, 3 * n)
+  };
+}
+async function inflate(b64) {
+  const ds = new DecompressionStream('deflate');
+  return new Response(new Blob([bytes(b64)]).stream().pipeThrough(ds)).arrayBuffer();
+}
 function decode(b64, mime) {
   const blob = new Blob([bytes(b64)], { type: mime });
   if (self.createImageBitmap) {
@@ -916,13 +1105,57 @@ const ui = {
   ex: document.getElementById('ex'), detail: document.getElementById('detail'),
   shadows: document.getElementById('shadows'), wet: document.getElementById('wet'),
   objs: document.getElementById('objs'), reach: document.getElementById('reach'),
-  autoperf: document.getElementById('autoperf')
+  autoperf: document.getElementById('autoperf'),
+  cut: document.getElementById('cut'), cutaway: document.getElementById('cutaway'),
+  tint: document.getElementById('tint'), mine: document.getElementById('mine')
 };
 if (OBJ_DRAWS && OBJ_DRAWS.length) {
   document.getElementById('objRow').hidden = false;
   document.getElementById('reachRow').hidden = false;
 }
 let exag = 1, shadowStale = true;
+
+/* A floor has no sky to cast a shadow from and a rock to slice, so the controls
+   change with it. The ones that only make sense for the rock stay hidden on
+   the surface, where nothing here exists. */
+if (CAVE) {
+  document.getElementById('azLabel').textContent = 'Light direction';
+  document.getElementById('elLabel').textContent = 'Light height';
+  ui.shadows.checked = false;
+  document.getElementById('shadowRow').hidden = true;
+  for (const id of ['cutawayRow', 'tintRow', 'cutRow'])
+    document.getElementById(id).hidden = false;
+  ui.cut.min = Math.floor(CAVE.low);
+  ui.cut.max = Math.ceil(CAVE.high);
+  ui.cut.value = ui.cut.max;
+  document.getElementById('help').insertAdjacentHTML('beforeend',
+    ' &middot; <b>[ ]</b> cut');
+  const box = document.getElementById('rock');
+  box.hidden = !(CAVE.materials && CAVE.materials.length);
+  for (const [name, rgb, share] of CAVE.materials || []) {
+    const row = document.createElement('div');
+    row.className = 'krow';
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    dot.style.background = 'rgb(' + rgb.join(',') + ')';
+    const label = document.createElement('span');
+    label.textContent = name;
+    const pct = document.createElement('span');
+    pct.className = 'n';
+    pct.textContent = (share * 100).toFixed(share < 0.1 ? 1 : 0) + '%';
+    row.append(dot, label, pct);
+    box.appendChild(row);
+  }
+}
+/* The cut, in metres and not exaggerated; at the top of its range there is no
+   cut at all. */
+function cutHeight() {
+  return !CAVE || +ui.cut.value >= +ui.cut.max ? 1e9 : +ui.cut.value;
+}
+function moveCut(dir) {
+  ui.cut.value = Math.min(+ui.cut.max, Math.max(+ui.cut.min, +ui.cut.value + dir * 4));
+  readUi();
+}
 
 /* --------------------------------------------------------------- the chrome */
 /* The world is the thing worth looking at, so everything else starts put away
@@ -958,6 +1191,14 @@ function sunVec() {
   return [Math.cos(e) * Math.sin(a), Math.sin(e), -Math.cos(e) * Math.cos(a)];
 }
 function reset() {
+  if (CAVE) {
+    const lo = CAVE.lo, sp = CAVE.span;
+    cam.yaw = 0.55; cam.pitch = 0.8;
+    cam.tx = lo[0] + sp[0] / 2; cam.tz = lo[2] + sp[2] / 2;
+    cam.ty = (lo[1] + sp[1] * 0.4) * exag;
+    cam.dist = Math.max(sp[0], sp[2]) * 1.05;
+    return;
+  }
   cam.yaw = 0.55; cam.pitch = 0.52;
   cam.tx = 0; cam.tz = 0;
   cam.ty = (META.sea === null ? META.lo : META.sea) * exag;
@@ -1025,6 +1266,11 @@ addEventListener('keydown', e => {
   if (k === 'h') { setBare(!document.body.classList.contains('bare')); return; }
   if (k === 'n' && !namesBtn.hidden) { setNames(!namesOn); return; }
   if (k === 'r') { reset(); return; }
+  if (CAVE && (k === '[' || k === ']' || k === 'pagedown' || k === 'pageup')) {
+    e.preventDefault();
+    moveCut(k === '[' || k === 'pagedown' ? -1 : 1);
+    return;
+  }
   if (k === 't') { cam.pitch = 1.553; return; }
   if ('wasdqe'.includes(k)) held.add(k);
 });
@@ -1435,42 +1681,69 @@ const exOut = document.getElementById('exOut'), eyeOut = document.getElementById
 const fpsOut = document.getElementById('fps');
 
 const reachOut = document.getElementById('reachOut');
+const cutOut = document.getElementById('cutOut');
 
 function readUi() {
   azOut.textContent = ui.az.value + '°';
   elOut.textContent = ui.el.value + '°';
   reachOut.textContent = ui.reach.value + ' m';
+  if (CAVE) {
+    const c = cutHeight();
+    cutOut.textContent = c > 1e8 ? 'off' : c + ' m';
+  }
   const e = ui.ex.value / 10;
   exOut.textContent = e.toFixed(1) + '×';
   if (e !== exag) { cam.ty *= e / exag; exag = e; }
   shadowStale = true;
 }
-for (const el of [ui.az, ui.el, ui.ex, ui.reach]) el.addEventListener('input', readUi);
+for (const el of [ui.az, ui.el, ui.ex, ui.reach, ui.cut]) el.addEventListener('input', readUi);
 
 async function start() {
+  let rock = null;
+  if (CAVE) {
+    if (typeof DecompressionStream === 'undefined') {
+      giveUp('This browser cannot unpack the caves.',
+             'The underground is sent compressed and the page needs '
+             + 'DecompressionStream to read it: Chrome or Edge 80, Firefox 113 '
+             + 'or Safari 16.4 and newer have it.');
+      return;
+    }
+    document.getElementById('wait').textContent = 'unpacking the caves\u2026';
+    rock = unpackCave(await inflate(CAVE_BLOB), CAVE);
+  }
   const [colour, height, prop] = await Promise.all([
     decode(__COLOUR__, '__COLOUR_MIME__'), decode(__HEIGHT__, 'image/png'),
     __PROP__ ? decode(__PROP__, 'image/png') : null
   ]);
 
-  /* A card only has to offer 2048; anything bigger and the colour has to come
-     down to fit, which costs nothing but sharpness at the closest zoom. */
-  const cap = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-  let src = colour;
-  if (Math.max(colour.width, colour.height) > cap) {
-    const k = cap / Math.max(colour.width, colour.height);
+  /* The colour comes at the detail the map was drawn at, which at fine is a
+     metre a texel and nine thousand across. A card only has to offer 2048, and
+     one that offers more can still run out of memory for it; either way it
+     comes down by halves until it fits, which costs sharpness at the closest
+     zoom and nothing else. */
+  function shrunk(img, side) {
+    const k = side / Math.max(img.width, img.height);
+    if (k >= 1) return img;
     const c = document.createElement('canvas');
-    c.width = Math.max(1, Math.round(colour.width * k));
-    c.height = Math.max(1, Math.round(colour.height * k));
+    c.width = Math.max(1, Math.round(img.width * k));
+    c.height = Math.max(1, Math.round(img.height * k));
     const g = c.getContext('2d');
     g.imageSmoothingQuality = 'high';
-    g.drawImage(colour, 0, 0, c.width, c.height);
-    src = c;
+    g.drawImage(img, 0, 0, c.width, c.height);
+    return c;
   }
-
-  const texColour = texture(src, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-  gl.generateMipmap(gl.TEXTURE_2D);
+  let side = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE),
+                      Math.max(colour.width, colour.height));
+  let texColour = null;
+  for (;;) {
+    for (let i = 0; i < 8 && gl.getError() !== gl.NO_ERROR; i++) {}
+    texColour = texture(shrunk(colour, side), gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    if (gl.getError() !== gl.OUT_OF_MEMORY || side <= 2048) break;
+    gl.deleteTexture(texColour);
+    side = Math.floor(side / 2);
+  }
   const aniso = gl.getExtension('EXT_texture_filter_anisotropic');
   if (aniso) {
     gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT,
@@ -1495,6 +1768,7 @@ async function start() {
   const pSea = META.sea === null ? null : program(SEA_VS, SEA_FS);
   const haveObjects = !!(OBJ_DRAWS && OBJ_DRAWS.length);
   const pObj = haveObjects ? program(OBJ_VS, OBJ_FS) : null;
+  const pCave = rock ? program(CAVE_VS, CAVE_FS) : null;
 
   /* The terrain, the water and the sky have no vertex attributes at all, but a
      bound array object is still required before a draw call. */
@@ -1538,6 +1812,33 @@ async function start() {
     gl.bindVertexArray(blankVao);
   }
 
+  /* The rock: one array object holding every attribute of the mesh. Once it is
+     on the card the arrays are let go, since they are the biggest thing the
+     page ever holds in memory. */
+  let caveVao = null;
+  if (rock) {
+    caveVao = gl.createVertexArray();
+    gl.bindVertexArray(caveVao);
+    const attr = (name, data, size, type, normalized) => {
+      const at = gl.getAttribLocation(pCave, name);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+      if (at < 0) return;
+      gl.enableVertexAttribArray(at);
+      gl.vertexAttribPointer(at, size, type, normalized, 0, 0);
+    };
+    attr('aPos', rock.pos, 3, gl.UNSIGNED_SHORT, true);
+    attr('aNormal', rock.normal, 3, gl.BYTE, true);
+    attr('aAo', rock.ao, 1, gl.UNSIGNED_BYTE, true);
+    attr('aRgb', rock.rgb, 3, gl.UNSIGNED_BYTE, true);
+    attr('aFlags', rock.flags, 1, gl.UNSIGNED_BYTE, false);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, rock.index, gl.STATIC_DRAW);
+    gl.bindVertexArray(blankVao);
+    if (rock.mine) document.getElementById('mineRow').hidden = false;
+    rock = null;
+  }
+
   /* Point the instance attributes at one mesh's run of instances. Their layout
      never changes, only where in the buffer they start. */
   function atInstance(first) {
@@ -1562,6 +1863,7 @@ async function start() {
     gl.useProgram(p);
     if (p.u.uHeight) gl.uniform1i(p.u.uHeight, 0);
     if (p.u.uColour) gl.uniform1i(p.u.uColour, 1);
+    if (p.u.uRelief) gl.uniform1f(p.u.uRelief, META.relief || 0);
     if (p.u.uShadow) gl.uniform1i(p.u.uShadow, 2);
     if (p.u.uProp) gl.uniform1i(p.u.uProp, 3);
     if (p.u.uPropCeiling) gl.uniform1f(p.u.uPropCeiling, META.propCeiling);
@@ -1576,6 +1878,14 @@ async function start() {
     if (p.u.uShallow) gl.uniform3fv(p.u.uShallow, LIQUID.shallow);
     if (p.u.uDeep) gl.uniform3fv(p.u.uDeep, LIQUID.deep);
     if (p.u.uShadowOn) gl.uniform1f(p.u.uShadowOn, ui.shadows.checked ? 1 : 0);
+    if (p.u.uCut) gl.uniform1f(p.u.uCut, cutHeight());
+    if (CAVE) {
+      if (p.u.uLo) gl.uniform3fv(p.u.uLo, CAVE.lo);
+      if (p.u.uSpan3) gl.uniform3fv(p.u.uSpan3, CAVE.span);
+      if (p.u.uTint) gl.uniform1f(p.u.uTint, ui.tint.checked ? 1 : 0);
+      if (p.u.uMine) gl.uniform1f(p.u.uMine, ui.mine.checked ? 1 : 0);
+      if (p.u.uLowHigh) gl.uniform2f(p.u.uLowHigh, CAVE.low, CAVE.high);
+    }
   }
 
   function bakeShadows() {
@@ -1608,7 +1918,8 @@ async function start() {
 
     sun = sunVec();
     eye = eyeOf();
-    if (shadowStale) { bakeShadows(); shadowStale = false; }
+    /* A floor has no sun to shadow anything from. */
+    if (shadowStale) { if (!CAVE) bakeShadows(); shadowStale = false; }
 
     /* The near plane has to follow the zoom: fixed at a metre it throws away
        most of the depth buffer when you are a kilometre up. */
@@ -1657,6 +1968,22 @@ async function start() {
         gl.drawElementsInstanced(gl.TRIANGLES, d.elems, gl.UNSIGNED_INT,
                                  d.index * 4, d.count);
       }
+      gl.bindVertexArray(blankVao);
+    }
+
+    if (caveVao) {
+      gl.bindVertexArray(caveVao);
+      common(pCave);
+      gl.uniformMatrix4fv(pCave.u.uVP, false, vp);
+      /* The cutaway is the culling: triangles face the air, so the rock's far
+         side is the side a camera above a cave is looking at. */
+      if (ui.cutaway.checked) {
+        gl.enable(gl.CULL_FACE);
+        gl.cullFace(gl.BACK);
+        gl.frontFace(gl.CCW);
+      }
+      gl.drawElements(gl.TRIANGLES, 3 * CAVE.triangles, gl.UNSIGNED_INT, 0);
+      gl.disable(gl.CULL_FACE);
       gl.bindVertexArray(blankVao);
     }
 
@@ -1720,12 +2047,17 @@ def _b64(data):
 
 def _colour(image):
     """The ground colour, in whichever format keeps the page smallest."""
-    for mime, opts in (("image/webp", dict(format="WEBP", quality=92, method=4)),
+    # The alpha is the fine relief (terrain3d.relief_alpha): smooth, and a
+    # centimetre or two is all it needs, so lossy alpha costs a megabyte where
+    # lossless costs twenty. JPEG has no alpha and goes without it.
+    for mime, opts in (("image/webp", dict(format="WEBP", quality=92, method=4,
+                                           alpha_quality=60)),
                        ("image/jpeg", dict(format="JPEG", quality=92)),
                        ("image/png", dict(format="PNG", optimize=True))):
         try:
             buf = io.BytesIO()
-            image.save(buf, **opts)
+            (image.convert("RGB") if mime == "image/jpeg" else image
+             ).save(buf, **opts)
         except Exception:
             continue
         return _b64(buf.getvalue()), mime
@@ -1774,6 +2106,15 @@ CAVERN_SKY = {"top": (0.020, 0.019, 0.018),
               "sun": 0.0}
 
 
+def _dug():
+    """What the player dug, as the plan marks it: palette.DUG_RGB."""
+    r, g, b = (c / 255.0 for c in palette.DUG_RGB)
+    return ("const vec3 DUG_RGB = vec3(%.4f, %.4f, %.4f);\n"
+            "const float DUG_STRIPE = %.2f;\n"
+            "const float DUG_PERIOD = %.2f;"
+            % (r, g, b, palette.DUG_STRIPE, palette.DUG_PERIOD))
+
+
 def _sky(sky):
     s = dict(DAYLIGHT_SKY, **(sky or {}))
     return ("const vec3 SKY_TOP = vec3(%.4f, %.4f, %.4f);\n"
@@ -1784,14 +2125,17 @@ def _sky(sky):
 
 
 def write_html(path, colour, height, meta, stats, title, subtitle,
-               prop=None, objects=None, places=None, floors=None, sky=None):
+               prop=None, objects=None, places=None, floors=None, sky=None,
+               caves=None):
     """colour: PIL Image. height: (h, w, 4) uint8 from terrain3d.
 
     ``prop`` is the separate prop-height field the shadow pass needs once the
     props have left the ground, ``objects`` is what objects3d.collect returned
     -- a mesh library, an instance buffer and a draw list -- ``places`` is
     poi.collect's landmarks, already in the frame the world is drawn in, and
-    ``floors`` is the lift panel for a world with an underground under it.
+    ``floors`` is the lift panel for a world with an underground under it, and
+    ``caves`` is caves3d.page_payload's answer for a floor whose rock has been
+    meshed: its blob goes into the page and the page draws it as a cutaway.
     """
     from .assets import CATEGORY_RGB
     from .viewer import lift
@@ -1814,8 +2158,11 @@ def write_html(path, colour, height, meta, stats, title, subtitle,
             ("__OBJ_INDEX__", _buffer(o.get("index"))),
             ("__OBJ_INST__", _buffer(o.get("instances"))),
             ("__PLACES__", json.dumps(places or [])),
+            ("__CAVE__", json.dumps(caves["meta"]) if caves else "null"),
+            ("__CAVE_BLOB__", "'%s'" % _b64(caves["blob"]) if caves else "null"),
             ("__LIFT__", lift(floors)),
             ("__SKY__", _sky(sky)),
+            ("__DUG__", _dug()),
             ("__CAT_RGB__", json.dumps(CATEGORY_RGB)),
             # What the ticked-off places are remembered under. The world's name
             # rather than the file's, so moving or renaming the page keeps them.

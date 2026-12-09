@@ -47,6 +47,7 @@ from .detail import NO_LIQUID
 from .render import MapRenderer, _orient, _smooth
 from .savefile import CELL_SIZE, CHUNK_SIZE, CHUNKS_PER_CELL
 from .smlua import Uuid, Vec3
+from .voxels import FULL, ISO
 
 # A floor is this many chunks tall -- 256 m -- from the game's
 # survival/terrain/underground/chunk_raster.lua, MIN_HEIGHT_IN_CHUNKS to
@@ -162,6 +163,37 @@ class Floor(object):
     def __repr__(self):
         return "<Floor %d %s: %d pieces, %d tunnels>" % (
             self.depth, self.name, len(self.pieces), len(self.tunnels))
+
+
+# A floor's plan is drawn a metre to the pixel unless asked for finer. A floor
+# is small beside the world above it -- the Mining Hub's whole grid is two
+# kilometres a side, its workings under one -- and its rock is read a metre at
+# a time, so anything coarser throws detail away. The 3D page takes the scale
+# it is given: there the rock is a mesh, and the plan is only the colour of
+# the ground the mesh does not cover.
+PLAN_PX = 64
+
+
+def plan_px(px, three_d=False):
+    """Pixels per cell for a floor, given what the world above was asked for."""
+    px = max(CHUNKS_PER_CELL, int(px))
+    return px if three_d else max(px, PLAN_PX)
+
+
+def rock_of(floor, save_file, tile_index):
+    """A floor's voxels with the player's digging in them, and what colour
+    its materials are: (rock, materials, None), or (None, None, why) when the
+    rock cannot be read -- a tile from a mod, say -- and the floor has to be
+    drawn from its tiles' layers instead."""
+    from . import voxelmats
+    from . import voxels
+
+    try:
+        rock = voxels.build(floor, tile_index, save=save_file)
+    except Exception as e:                       # the plan is still worth having
+        return None, None, "%s: %s" % (type(e).__name__, e)
+    game_dir = getattr(tile_index, "game_dir", None)
+    return rock, voxelmats.for_world(game_dir, floor.world.cls), None
 
 
 # -- reading a floor out of a save ---------------------------------------
@@ -325,7 +357,8 @@ class UndergroundRenderer(MapRenderer):
     point -- which is what looking down at a cave system gets you.
     """
 
-    def __init__(self, floor, tile_index, px=32, asset_db=None, structures=True):
+    def __init__(self, floor, tile_index, px=32, asset_db=None, structures=True,
+                 rock=None, materials=None):
         # Placements land on chunk boundaries, so a chunk has to be a whole
         # number of pixels or a pocket would drift a fraction of a chunk from
         # where the save puts it.
@@ -336,6 +369,16 @@ class UndergroundRenderer(MapRenderer):
         self.missing = set(floor.missing)
         self.ceiling = floor.ceiling
         self.tunnel_pixels = 0
+        # The floor's voxels (voxels.build) and what colour they are
+        # (voxelmats). With them the plan is the rock's own; without them it
+        # is put together from the tiles' layers, as it was before the rock
+        # could be read.
+        self.rock = rock
+        self.materials = materials
+        self.plan = None          # cavemap.Plan, a metre to the pixel
+        self.land = None          # where a floor tile's own ground is the floor
+        self.pooled = None        # where water lies on the rock's own floors
+        self.mine = None          # where the player's digging made the floor
 
     @staticmethod
     def _blend(mats):
@@ -373,6 +416,12 @@ class UndergroundRenderer(MapRenderer):
         pools = np.full((rows, cols), NO_LIQUID, np.float32) if self.baker else None
         kinds = np.zeros((rows, cols), np.uint8) if self.baker else None
 
+        on_rock = self.rock is not None and self.materials is not None
+        land = vfloor = None
+        if on_rock:
+            vfloor = self._lay_plan(img, hmap, zbuf, rows, cols)
+            land = np.zeros((rows, cols), bool)
+
         groups = {}
         for p in self.floor.pieces:
             groups.setdefault(p.tile, []).append(p)
@@ -392,13 +441,22 @@ class UndergroundRenderer(MapRenderer):
                 overlay = self.baker.bake(tile, ground)
                 self.props += (self.baker.drawn - seen) * len(pieces)
             for p in pieces:
-                self._place(p, ch, rows, colour, ground, overlay,
-                            img, hmap, zbuf, top, pools, kinds)
+                if on_rock:
+                    self._place_on_rock(p, ch, rows, colour, ground, overlay,
+                                        img, hmap, zbuf, top, pools, kinds,
+                                        land, vfloor)
+                else:
+                    self._place(p, ch, rows, colour, ground, overlay,
+                                img, hmap, zbuf, top, pools, kinds)
             done += len(pieces)
             if progress:
                 progress(done, total)
 
-        self._dig(ch, rows, img, hmap, zbuf, top)
+        # The rock already has the tunnels cut through it, at the width they
+        # were dug; only a plan made of tiles has to draw them in.
+        if not on_rock:
+            self._dig(ch, rows, img, hmap, zbuf, top)
+        self.land = land
 
         self.dug = zbuf > -1e8
         # Rock the workings never reached has no floor to speak of, and letting
@@ -415,6 +473,8 @@ class UndergroundRenderer(MapRenderer):
         # would drown the whole floor, since a floor starts at zero.
         level = np.full(hmap.shape, NO_LIQUID, np.float32) if pools is None \
             else pools
+        if on_rock:
+            self.pooled = (level > NO_LIQUID) & (level > hmap + 0.03) & self.dug
         if fields:
             self._keep(img, hmap, top, level, kinds)
         if hillshade:
@@ -429,6 +489,16 @@ class UndergroundRenderer(MapRenderer):
         if water:
             img = self._apply_water(img, hmap, top, level, kinds)
         return np.clip(img, 0, 255).astype(np.uint8)
+
+    def _light_structures(self, img, top):
+        """As on the surface, but only on the floors. Rock nobody dug is the
+        page the plan is drawn on, not ground a prop can throw a shadow
+        across: shaded, every prop at the edge of a cave smears a dark streak
+        out into it."""
+        rock = ~self.dug
+        keep = img[rock].copy()
+        MapRenderer._light_structures(self, img, top)
+        img[rock] = keep
 
     def _tint(self, img, hmap, strength=0.5):
         """Shift the dug ground towards cool as it goes down.
@@ -446,6 +516,139 @@ class UndergroundRenderer(MapRenderer):
         t = np.clip((hmap[self.dug] - self.floor_lo) / span, 0.0, 1.0)[:, None]
         mix = lo * (1.0 - t) + hi * t
         img[self.dug] *= 1.0 - strength + mix * strength
+
+    def _lay_plan(self, img, hmap, zbuf, rows, cols):
+        """Put the rock's own floors down first: everything a tile adds has to
+        stand above them to be seen.
+
+        Returns the floor heights, so a tile's ground can be judged against
+        the rock rather than against whatever else was laid before it.
+        """
+        from . import cavemap
+
+        x0, y0 = self.x0 * CELL_SIZE, self.y0 * CELL_SIZE
+        x1, y1 = (self.x1 + 1) * CELL_SIZE, (self.y1 + 1) * CELL_SIZE
+        self.plan = cavemap.plan(self.rock, x0, y0, x1, y1)
+        p = self.plan.resample(rows, cols)
+        have = p.dug
+        rgb = cavemap.colour(p, self.materials)
+        # A crack in a wall is darker than the middle of a cavern floor. The
+        # hillshade cannot say so -- the slope is the same -- but how much
+        # open space hangs over the floor can.
+        o = np.clip((p.open - 0.04) / 0.56, 0.0, 1.0)
+        rgb *= (0.5 + 0.5 * o * o * (3.0 - 2.0 * o))[:, :, None]
+        mine = p.mine & have
+        if mine.any():
+            dig = np.asarray(palette.DUG_RGB, np.float32)
+            yy, xx = np.nonzero(mine)
+            mpp = CELL_SIZE / float(self.px)
+            # Diagonal stripes a few metres apart, in world metres so they keep
+            # their spacing at any scale, over a lighter tint that still marks
+            # a hole too small for a stripe to cross.
+            along = ((yy + xx) * mpp) % palette.DUG_PERIOD
+            a = np.where(along < palette.DUG_STRIPE, 0.7, 0.35)[:, None]
+            rgb[yy, xx] = rgb[yy, xx] * (1.0 - a) + dig * a
+        self.mine = mine
+        img[have] = rgb[have]
+        hmap[have] = p.floor[have]
+        zbuf[have] = p.floor[have]
+        return np.where(have, p.floor, -1e9).astype(np.float32)
+
+    def _place_on_rock(self, p, ch, rows, colour, ground, overlay, img, hmap,
+                       zbuf, top, pools, kinds, land, vfloor):
+        """One laying over the rock's floors.
+
+        What a tile adds underground is not what it adds on the surface. Its
+        props stand wherever the tile puts them, so they are drawn wherever
+        they stand above the floor that is shown. Its ground is only drawn by
+        the game for a floor tile -- GetHeightAt in terrain_underground.lua
+        asks the cell's own tile and nothing else -- and only shows where it
+        is open to the air: the Mining Hub's entrances are boxes cut out of
+        the rock with the tile's ground for a floor and its props for walls,
+        while under every cave the same ground runs on buried in bedrock.
+        """
+        sy, sx = p.sy * ch, p.sx * ch
+        sh, sw = p.sh * ch, p.sw * ch
+        if sy + sh > colour.shape[0] or sx + sw > colour.shape[1]:
+            return
+        cut = (slice(sy, sy + sh), slice(sx, sx + sw))
+        base = p.z0 * CHUNK_SIZE
+        g = _orient(ground[cut], p.rot) + base
+        dh, dw = g.shape
+        iy = rows - (p.dy * ch) - dh
+        ix = p.dx * ch
+        if iy < 0 or ix < 0 or iy + dh > rows or ix + dw > img.shape[1]:
+            return
+        box = (slice(iy, iy + dh), slice(ix, ix + dw))
+
+        # Where each pixel of the laying is in the world, a metre to a voxel.
+        mpp = CELL_SIZE / float(self.px)
+        xs = np.floor(self.x0 * CELL_SIZE + (ix + np.arange(dw) + 0.5) * mpp)
+        ys = np.floor((self.y1 + 1) * CELL_SIZE
+                      - (iy + np.arange(dh) + 0.5) * mpp)
+        if p.kind == "floor":
+            v = self.rock.at(np.broadcast_to(xs[None, :], (dh, dw)),
+                             np.broadcast_to(ys[:, None], (dh, dw)),
+                             np.floor(g + 0.5))
+            open_ = (v & FULL) <= ISO
+        else:
+            open_ = np.zeros((dh, dw), bool)
+
+        cover = prop_rgb = prop_top = None
+        surface = kind = None
+        if overlay is not None:
+            if overlay.cover is not None:
+                cover = _orient(overlay.cover[cut], p.rot)
+                prop_rgb = _orient(overlay.rgb[cut], p.rot)
+                prop_top = g + _orient(overlay.top[cut], p.rot)
+            if overlay.surface is not None:
+                here = _orient(overlay.surface[cut], p.rot)
+                surface = np.where(here > NO_LIQUID, here + base, NO_LIQUID)
+                kind = _orient(overlay.kind[cut], p.rot)
+
+        floor_z = zbuf[box].copy()
+        ground_wins = open_ & (g > floor_z)
+        land[box] |= open_ & (g >= vfloor[box] - 0.25)
+        prop_wins = None
+        if cover is not None:
+            prop_wins = (cover > 0.0) & (prop_top > np.maximum(
+                floor_z, np.where(ground_wins, g, -1e9)))
+
+        shown = ground_wins.copy()
+        if prop_wins is not None:
+            shown |= prop_wins
+        if shown.any():
+            new_floor = np.where(ground_wins, g, hmap[box])
+            rgb = _orient(colour[cut], p.rot)
+            if prop_wins is not None:
+                a = np.where(prop_wins, cover, 0.0)[:, :, None]
+                rgb = rgb * (1.0 - a) + prop_rgb * a
+            np.copyto(img[box], rgb, where=shown[:, :, None])
+            np.copyto(hmap[box], new_floor, where=shown)
+            vis = new_floor
+            if prop_wins is not None:
+                vis = np.where(prop_wins, prop_top, new_floor)
+            np.copyto(zbuf[box], vis, where=shown)
+            if top is not None:
+                stand = np.zeros_like(g)
+                if prop_wins is not None:
+                    stand = np.where(prop_wins, prop_top - new_floor, 0.0)
+                np.copyto(top[box], stand, where=shown)
+        if pools is not None and surface is not None:
+            wet = (surface > NO_LIQUID) & (surface > hmap[box] + 0.03) \
+                & (surface > pools[box]) & (zbuf[box] > -1e8)
+            if wet.any():
+                # A tile's water is a box, and the rock does not stop at its
+                # edge. Where the box runs on into rock nobody dug, the water is
+                # in the rock: the game keeps the volume and nobody can see it.
+                # It shows only where there is open space at its surface.
+                wy, wx = np.nonzero(wet)
+                z = np.floor(surface[wy, wx])
+                air = ((self.rock.at(xs[wx], ys[wy], z) & FULL) <= ISO) \
+                    | ((self.rock.at(xs[wx], ys[wy], z + 1) & FULL) <= ISO)
+                wet[wy[~air], wx[~air]] = False
+            np.copyto(pools[box], surface, where=wet)
+            np.copyto(kinds[box], kind, where=wet)
 
     def _laid(self, p):
         from .objects3d import Laid
